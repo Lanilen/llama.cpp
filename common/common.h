@@ -438,7 +438,9 @@ struct common_params_speculative {
                    t == COMMON_SPECULATIVE_TYPE_DRAFT_LILICORR;
         });
 
-        return needs_rs_seq ? draft.n_max : 0u;
+        // a DSpark chained pass (--spec-draft-extend) verifies up to n_max + extend drafts
+        const bool dspark = std::find(types.begin(), types.end(), COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK) != types.end();
+        return needs_rs_seq ? (uint32_t) (draft.n_max + (dspark ? std::max(0, draft.extend) : 0)) : 0u;
     }
 };
 
