@@ -798,7 +798,10 @@ upload never runs while the GPU computes. `LLAMA_OFFLOAD_PREFETCH=1` removes tho
   3, each the size of the largest expert tensor, with a tail for the tensor's scales), through the cache's staging
   and background uploads, and the operation reads it there; the host waits only for the slot's previous tensor's
   operation to finish, on an event;
-- the batch doesn't record the picks;
+- the batch doesn't record the picks in the graph: they stay outputs of the graph and the host counts them for the
+  cache after the compute (`LLAMA_OFFLOAD_PREFETCH_NO_PICKS=1` drops them, as before: the restore after a released
+  prompt then knows nothing of the prompt's routing: on the 1920X + R9700, Flash-Next's answers after a 21k-token
+  prompt swapped 4,268 experts that way, 3,462 with the picks counted, 3,512 without the prefetch);
 - the slots go with the large batches' buffers, before the cache comes back.
 
 A looped model's expert tensors serve several passes, so the scheduler made one copy of each for the whole graph and
@@ -1149,6 +1152,7 @@ predictor the staging halves of the uploads are 512 MiB each, as with `LLAMA_MOE
 | `LLAMA_OFFLOAD_COPY_STATS=1` | at exit, the time the scheduler's expert copies took and the GiB they uploaded |
 | `LLAMA_OFFLOAD_PREFETCH=1` | a released batch's host experts go whole into a ring of device slots of their own, without the copies' waits ([The prefetch into slots](#released-prompts-the-prefetch-into-slots)) |
 | `LLAMA_OFFLOAD_PREFETCH_SLOTS=N` | with the prefetch: the slots in the ring (default 3) |
+| `LLAMA_OFFLOAD_PREFETCH_NO_PICKS=1` | with the prefetch: a released batch's picks are not counted for the cache (for comparisons) |
 | `LLAMA_LOOP_EXPS_COPY=1` | a looped model's later passes read their experts and scales through aliases, each pass its own copy (needed by the prefetch on such a model) |
 | `LLAMA_LOOP_EXPS_COPY_MIN=N` | with `LLAMA_LOOP_EXPS_COPY`: from N tokens a batch (default 32) |
 | `LLAMA_CKPT_PREFAULT=0` | llama-server: the next context checkpoint's state buffer is not prepared ahead (by default it is allocated and its pages touched on a thread while the batches compute: a fresh 164 MiB buffer faulted its pages in during the state copy, 100-470 ms a checkpoint on the RTX 4070 Ti, 17-22 ms into touched pages) |

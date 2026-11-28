@@ -3,6 +3,25 @@
 What changed in the fork's `polaris` branch at each landing and each upstream merge, with the measurements that
 accepted it, newest first. [FORK.md](FORK.md) describes the fork as it is; this file is its history.
 
+## 2026-11-29: the prefetch counts a released batch's picks; the guide's night results
+
+`polaris` 797a837ce → the merges of `pf-picks` (f3ceff579) and `docs-1129` (9923276a4), both branches of `polaris`
+a03733d85.
+- **`LLAMA_OFFLOAD_PREFETCH` no longer forgets a released batch's routing.** The prefetch left the hot spare's record
+  op out of every batch (its read on the CPU waits for the GPU at each layer), so the cache's restore after a released
+  prompt knew nothing of that prompt. The picks now stay graph outputs (`t_moe_picks`) and the host counts them with
+  the record op's own code after the compute; `LLAMA_OFFLOAD_PREFETCH_NO_PICKS=1` gives the old behaviour. On the
+  1920X + R9700, Flash-Next with the prefetch, answers after a 21k-token prompt: 4,268 → 3,462 swaps (3,512 without the
+  prefetch), 16.1 → 13.3 MiB uploaded a token, and the long answers bit-identical to the run without the prefetch. The
+  prefetch's prompts keep their gain (685 → 930 tok/s on the 21k prompt). Still open: a verify step after a released
+  prompt stays ~5–8% slower with the prefetch, in the small input copies onto the GPU (5.3 → 9.2 ms a graph;
+  `GGML_VK_ASYNC_TRANSFER_MIN=0` recovers a third), and the prefetch's fit loses 138.9 MiB. `moe-check.sh --quick` on
+  the RTX 4070 Ti: 14/14.
+- **docs/inkling2-mini.md:** `-bs` no longer slows prompts, probabilistic verification at temperature > 0, the RX 480's
+  released prompts (the recipe, kept vs released, the cache size: 5,000 MiB stays, 5,250 fills the card), and the night's
+  measured negatives (longer drafts, the learned cap, extending a full draft, the target's confidence, dropping the first
+  drafted token) under Tried and not kept.
+
 ## 2026-11-29: IQ1 on Zen 1 and Zen 2
 
 `polaris` a03733d85 → the merge of `cpu-zen-pdep` (3afee4a29, a branch of its own on upstream 8e23278c7). The AVX2

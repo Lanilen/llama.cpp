@@ -164,7 +164,8 @@ depends on its size:
   pinned staging memory and background uploads, instead of the backend's synchronous copy from the mmapped weights.
 - **With `LLAMA_OFFLOAD_PREFETCH=1` a released batch's experts go whole into a ring of device slots of their own**
   (`LLAMA_OFFLOAD_PREFETCH_SLOTS`, 3), through the fast copies but without their drain, the router's read-back or the
-  CPU's record of the picks, so a layer's upload runs while the GPU computes the layers before it. A looped model's
+  CPU's record of the picks in the graph (the host counts them after the compute), so a layer's upload runs while the
+  GPU computes the layers before it. A looped model's
   later passes need `LLAMA_LOOP_EXPS_COPY=1`, which gives each pass its own copy of the experts and their scales
   (`LLAMA_LOOP_EXPS_COPY_MIN`: from that many tokens a batch); it also cuts Inkling 2 Mini's prompt buffer from 7.9 to
   1.7 GB. On the 14600KF + RTX 4070 Ti, Inkling 2 Mini's 3.6k-token prompt reads at 723–729 tok/s released with the
