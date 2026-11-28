@@ -261,6 +261,48 @@ serves fewer (61.8% against 66.7% at Q8_0) and a token takes 80.1 ms against 77.
 **The fusions of 2026-11-23** (the loop controllers, the short convolutions, the SITU activation, the attention's
 biased mask) shorten a token by 10%: 75.5 → 67.8 ms with the Q8_0 on the document above, with the same text.
 
+### Released prompts and the drafter on the RX 480
+
+The RTX 4070 Ti's release (above) works on the 8 GB card too: prompts above 512 tokens release the cache and run on the
+GPU at `-b 2048 -ub 2048`, with the fast copies and the loop's aliases. Without `--no-op-offload` RADV places what
+doesn't fit in system memory, so watch GTT: at `-ub 1024` the same setup spilled 7 GB there and read prompts slower
+than with the cache kept. The prefetch (`LLAMA_OFFLOAD_PREFETCH`) buys nothing here and costs the answers a little,
+so it is left out:
+
+```bash
+GOMP_SPINCOUNT=30000000 GGML_CPU_MMID_FLAT=128 GGML_CPU_MMID_GLU=1 GGML_CPU_MMID_FFN=1 \
+  GGML_VK_FLOPS_PER_SUBMIT=25000000 LLAMA_GRAPH_CACHE=8 \
+  LLAMA_OFFLOAD_FAST=1 LLAMA_LOOP_EXPS_COPY=1 LLAMA_LOOP_EXPS_COPY_MIN=513 \
+llama-server -m Inkling-2-Mini-UD-Q4_K_XL.gguf -dev Vulkan3 -ngl 99 -ot _exps=CPU -t 12 -np 1 -b 2048 -ub 2048 \
+  --moe-cache-mode hot-spare --moe-cache-mib 5000 --moe-cache-resize --moe-cache-batch 512 \
+  --moe-cache-predictor inkling2-pred-v5.moepred --moe-cache-predictor-start inkling2-start-v5.moepred \
+  --moe-cache-predictor-device Vulkan3 --moe-cache-refill 0 --moe-cache-predictor-answer-gain 8 \
+  -md dspark-Inkling-2-Mini-Q8_0.gguf --spec-type draft-dspark --spec-draft-n-max 4 -ngld 99 \
+  --spec-draft-dict inkling2-dict-24k.txt --spec-draft-dict-families inkling2-families-1024.txt \
+  --spec-draft-exit-model inkling2-exit-v1.txt -bs
+```
+
+The two everyday requests with the kit, warm, two passes (the build of 2026-11-28):
+
+| | review: prompt, answer, request | notes: prompt, answer, request |
+| --- | --- | --- |
+| prompts kept (the settings of the section above + the kit) | 61.9 tok/s, 21.2, 116.6 s | 58.4, 21.8, 97.6 s |
+| released at `-ub 2048` | **119.7, 21.0–21.2, 86.6–87.6 s** | **115.8–116.0, 20.8–22.2, 69.2–71.7 s** |
+
+The prompts read about twice as fast, and a request takes a quarter less time. Pinned experts (`--load-mode none`)
+change nothing on this card: the link, not the staging copy, bounds the uploads there.
+
+**The cache size** with the drafter and this prompt path (generation hits, answers, VRAM at peak):
+
+| `--moe-cache-mib` | selections served | answers | VRAM at peak |
+| --- | --- | --- | --- |
+| 4000 | 73.5% | 20.3–21.4 tok/s | 7.4 GB |
+| 4500 | 77.4% | 20.1–21.3 | 7.9 GB |
+| 5000 | 80.0% | 20.7–22.2 | 7.9 GB |
+| 5250 | 81.3% | 15.2–17.0 | 8.2 GB |
+
+At 5250 the card is full (8,170 of 8,192 MiB) and the answers lose a quarter; 5000 is the size to run.
+
 ## Whole on one GPU: 1920X + R9700
 
 Inkling fits a Radeon AI PRO R9700 (32 GB) whole, so it needs no cache. llama-bench on one R9700, two passes each, the
@@ -450,8 +492,13 @@ verifies every drafted token over its whole vocabulary, so the answers are the m
   acceptance) stops a draft before the first token it predicts rejected, at a probability of 0.5. The first token is
   kept. Over the 0.8 stop: +1.9% at temperature 0, +2.2% at 1.0 on 35 varied prompts.
 - **`-bs`** (the target's sampling on the GPU, an upstream option): +5.4% at temperature 0 and +4.5% at 1.0 on the
-  same prompts, with the same answers at temperature 0. It reads prompts about 6% slower, from graph reallocations that
-  grow request by request, still to fix.
+  same prompts, with the same answers at temperature 0. Since the landing of 2026-11-28 a request's sampler chain of
+  the same kinds as the last one keeps the scheduler, so prompts no longer pay for it: on the R9700 the everyday
+  requests' prompts read at 2,014 and 1,984 tok/s with `-bs`, within 1.0–1.4% of no `-bs` (1,916 and 1,887 before).
+- **Probabilistic verification at temperature > 0** (`--spec-draft-sampling probabilistic`): with `-bs` the target's
+  filtered probabilities come from the GPU, and the rejection reads them in place, so at the model's temperature of
+  1.0 the 35 prompts run 3.5% faster than greedy verification (77.9 against 75.3 tok/s on the R9700). At temperature 0
+  both give the same answers.
 
 Checks: `LLAMA_MOD_CHECK=1` reads the dictionary's slots back after each change and compares them with the host's map;
 `LLAMA_MOD_FULL_LOGITS=1` scatters the drafter's logits to the whole vocabulary as before the slot sampler;
@@ -511,19 +558,19 @@ Ti setup from 4,541 dispatches to 2,652):
   these cards' batch costs.
 - **Flash attention's indexed bias for every batch:** see [Long context](#long-context); small batches keep the
   per-head mask.
+- **Longer drafts with the exit:** at `--spec-draft-n-max` 5 / 6 / 7 the 35 prompts run 0.8 / 2.0 / 4.6% slower than
+  at 4 on the R9700. A verified token costs ~4.7 ms there at every batch size from 2 to 8 tokens, and the drafter
+  computes all its positions however early the exit stops it. A learned cap (each step's length from the request's
+  history) lost 1.1% at temperature 0. Extending a confident draft by a second drafter pass from its fourth token
+  comes to under 1% in a replay of logged drafts unless the extra tokens are accepted far more often than the block's
+  own guesses are.
+- **The target's confidence as an input to the exit:** in the same replay the exit gains nothing from it, and the
+  cap model 0.4–1.0 points, before the replay's own optimism past the fourth position.
 - **Upstream's n-gram drafts** (`ngram-simple`, `ngram-mod`) on the two everyday requests: 3–20% slower on the R9700
   and up to 12% on an RX 480. The answers copy too little of their prompts.
 
 ## Still to measure
 
-- **The drafter on one RX 480 and on the RTX 4070 Ti,** beside the hot spare: with UD-Q4_K_XL an RX 480 has about
-  0.3 GB left, so a smaller cache or the Q4_K_M.
-- **A smaller draft vocabulary.** With the ARGMAX fixed, the output head and the Markov head's vocabulary matmul are
-  24% and 20% of a draft step on the R9700. A set of the likely tokens, chosen from the prompt and then as the answer
-  goes, would shrink both, and could raise acceptance if it leaves out tokens the drafter wrongly favours.
-- **A learned stop:** a model of the drafter's probabilities along the block (rising, falling, a dip) in place of one
-  threshold, trained on logs of drafts and their acceptance. (Two drafts at a near tie were scoped and dropped: on the
-  R9700 a verified token costs about 4.9 ms, 11.5% of a step, twice what the runner-up's hits would pay for.)
 - **Reading a shared expert once in a verify batch:** the tokens of a batch share about half their experts, and the
   dense mat-vec's extra columns are nearly free (1 / 2 / 8 columns: 74 / 74 / 128 µs); a first kernel lost to its own
   overhead.
@@ -532,3 +579,5 @@ Ti setup from 4,541 dispatches to 2,652):
   profile, and whether `-ub 1024` is the better middle at 256k.
 - **The distances on the GPU:** they are a query's position minus a cell's, filled on the CPU and uploaded with every
   ubatch.
+- **The drafter's block at the exit's length:** the drafter computes all `--spec-draft-n-max` positions however early
+  the exit stops (at 7 it costs 0.5 ms a step more than at 4, on every step).
