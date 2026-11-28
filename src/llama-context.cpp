@@ -2372,6 +2372,14 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
                 moe_cache->set_hidden(il, moe_hidden_buf.data(), moe_hidden_buf.size());
             }
         }
+        if (!res->t_moe_picks.empty()) {
+            ggml_backend_sched_synchronize(sched_active());
+            for (const auto & [il, t] : res->t_moe_picks) {
+                moe_picks_buf.resize(ggml_nelements(t));
+                ggml_backend_tensor_get(t, moe_picks_buf.data(), 0, ggml_nbytes(t));
+                moe_cache->record_host(il, moe_picks_buf.data(), t->ne[0], ggml_nelements(t) / t->ne[0]);
+            }
+        }
         dt.lap(decode_timing::HIDDEN);
         moe_cache->update(ubatch.n_tokens, moe_pos0, n_out == ubatch.n_tokens ? 1 : 0);
         dt.lap(decode_timing::UPDATE);

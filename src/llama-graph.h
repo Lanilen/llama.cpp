@@ -1061,6 +1061,9 @@ public:
 
     std::vector<ggml_tensor *> t_layer_inp;
     std::vector<ggml_tensor *> t_moe_hidden; // the newest token's row of t_layer_inp, for the MoE predictor (cparams.moe_hidden_inp)
+    // LLAMA_OFFLOAD_PREFETCH: each MoE layer's selected experts of a large batch, kept on the device and counted for the
+    // hot spare on the host after the compute (the CPU's per-layer read of them would drain the device at every layer)
+    std::vector<std::pair<int32_t, ggml_tensor *>> t_moe_picks;
 
     std::vector<ggml_tensor *> t_sampled;
     std::vector<ggml_tensor *> t_sampled_probs;
