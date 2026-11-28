@@ -360,6 +360,9 @@ struct common_params_speculative_draft {
     std::string cap_model;           // DSpark: a learned cap (LightGBM text model) of each step's draft length, up to n_max
     int32_t     cap_delta = 2;       // DSpark: the cap = the cap model's prediction (rounded) + this
     int32_t     extend = 0;          // DSpark + exit model: up to this many more tokens from a chained pass after a draft kept whole
+    std::string gate;                // DSpark: an entry gate (PREFIX.bin + PREFIX.txt): skip the drafter when P(first token accepted) is low
+    float       gate_th = 0.5f;      // DSpark: skip a step's draft when the gate's probability is below this
+    int32_t     gate_max_skips = 2;  // DSpark: at most this many skipped steps in a row
     float       extend_gate = 0.85f; // DSpark: extend only when the exit's P(every drafted token accepted) is at least this
 
     bool backend_sampling = true; // offload draft sampling to the backend (default: on)

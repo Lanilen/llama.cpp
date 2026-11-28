@@ -4512,6 +4512,28 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_SPEC_DRAFT_EXIT_THRESHOLD_SAMPLED"));
     add_opt(common_arg(
+        {"--spec-draft-gate"}, "PREFIX",
+        "DSpark: an entry gate, PREFIX.bin (the target's taps' and the anchor's projections) + PREFIX.txt (a LightGBM model): "
+        "a step whose P(first drafted token accepted) is below --spec-draft-gate-threshold skips the drafter",
+        [](common_params & params, const std::string & value) {
+            params.speculative.draft.gate = value;
+        }
+    ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_SPEC_DRAFT_GATE"));
+    add_opt(common_arg(
+        {"--spec-draft-gate-threshold"}, "P",
+        string_format("with --spec-draft-gate: skip the drafter below P (default: %.2f)", (double) params.speculative.draft.gate_th),
+        [](common_params & params, const std::string & value) {
+            params.speculative.draft.gate_th = std::stof(value);
+        }
+    ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_SPEC_DRAFT_GATE_THRESHOLD"));
+    add_opt(common_arg(
+        {"--spec-draft-gate-max-skips"}, "N",
+        string_format("with --spec-draft-gate: at most N skipped steps in a row (default: %d)", params.speculative.draft.gate_max_skips),
+        [](common_params & params, int value) {
+            params.speculative.draft.gate_max_skips = std::max(0, value);
+        }
+    ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_SPEC_DRAFT_GATE_MAX_SKIPS"));
+    add_opt(common_arg(
         {"--spec-draft-extend"}, "N",
         string_format("DSpark with --spec-draft-exit-model: a draft of --spec-draft-n-max tokens that the exit keeps whole, "
                       "with --spec-draft-extend-gate, gets up to N more from a second drafter pass of its block, each "

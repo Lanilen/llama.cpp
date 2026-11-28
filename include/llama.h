@@ -1255,6 +1255,10 @@ extern "C" {
     // Get the input embeddings of a specific layer, mirroring llama_get_embeddings()
     LLAMA_API float * llama_get_embeddings_layer_inp(struct llama_context * ctx, uint32_t lid);
 
+    // One row of the layer-input device buffer (llama_set_embeddings_layer_inp_dev) to host memory: the enabled layer
+    // inputs of the last batch's token at batch index row, n floats at most. Returns the floats copied, -1 without it.
+    LLAMA_API int32_t llama_get_layer_inp_dev_row(struct llama_context * ctx, int32_t row, float * dst, int32_t n);
+
     // Write the enabled layer inputs to a device buffer [n_layer_inp*n_embd, n_batch] instead of host memory.
     // Row r holds the token at batch index r, layers in ascending layer id order.
     LLAMA_API void llama_set_embeddings_layer_inp_dev(struct llama_context * ctx, bool value);

@@ -1148,6 +1148,9 @@ protected:
     // LiliCorr and the Inkling2 DSpark keep context features from h_nextn; the other heads only need the KV cache
     // called after the injection of a chunk, while h_nextn still holds the context features of batch_inject
     virtual void store_context_features(llama_seq_id /*seq_id*/, int32_t /*n_chunk*/) {}
+    // after a sequence's rows of a target batch were injected from the target's device buffer: rows beg_row ..
+    // beg_row + n_rows - 1 of that batch hold positions beg_pos ..
+    virtual void note_injected(llama_seq_id /*seq_id*/, int32_t /*beg_row*/, int32_t /*n_rows*/, llama_pos /*beg_pos*/) {}
 
 public:
     ~common_speculative_impl_draft_dflash() override {
@@ -1287,6 +1290,7 @@ public:
                         return false;
                     }
                     store_context_features(seq_id, n_chunk);
+                    note_injected(seq_id, i_batch_beg[seq_id], n_rows, batch_in.tokens[i_batch_beg[seq_id]].pos[0]);
                     continue;
                 }
 
@@ -1430,12 +1434,107 @@ struct common_speculative_impl_draft_dspark final : public common_speculative_im
     lgbm_tiny exit_model;
     lgbm_tiny exit_model_sampled; // --spec-draft-exit-model-sampled: the exit for sampled drafts (else exit_model)
     bool      exit_sampled_on = false;
+
+    // --spec-draft-gate PREFIX: the entry gate (inkling-spec gate_export.py). PREFIX.bin: int32 magic 'EGT1', n_in (the
+    // taps: the target's injected layer inputs, n_embd_enc), n_pc, n_apc, n_vocab; float mu[n_in], sd[n_in], pm[n_in] (the
+    // taps' standardization, then the PCA mean), comp[n_pc][n_in]; f16 anchor[n_vocab][n_apc] (each token's embedding
+    // projected). PREFIX.txt: LightGBM over the n_pc + n_apc components -> P(the first drafted token accepted).
+    struct entry_gate {
+        int32_t n_in = 0, n_pc = 0, n_apc = 0, n_vocab = 0;
+        std::vector<float>       mu, sd, pm, comp;
+        std::vector<ggml_fp16_t> anchor;
+        lgbm_tiny                model;
+    } gate;
+    bool gate_on = false;
+    struct gate_rows { int32_t beg_row = -1, n_rows = 0; llama_pos beg_pos = -1; };
+    std::vector<gate_rows> gate_last;  // per sequence: where its rows were in the target's last batch
+    std::vector<int32_t>   gate_streak; // per sequence: steps skipped in a row
+    std::vector<float>     gate_x, gate_z;
+    int64_t n_gate_steps = 0, n_gate_skips = 0;
+
+    bool gate_load(const std::string & prefix, std::string & err) {
+        FILE * f = fopen((prefix + ".bin").c_str(), "rb");
+        if (!f) {
+            err = "cannot open " + prefix + ".bin";
+            return false;
+        }
+        int32_t h[5] = {};
+        bool ok = fread(h, sizeof(int32_t), 5, f) == 5 && h[0] == 0x31544745; // 'EGT1'
+        auto & g = gate;
+        if (ok) {
+            g.n_in = h[1]; g.n_pc = h[2]; g.n_apc = h[3]; g.n_vocab = h[4];
+            g.mu.resize(g.n_in); g.sd.resize(g.n_in); g.pm.resize(g.n_in);
+            g.comp.resize((size_t) g.n_pc * g.n_in);
+            g.anchor.resize((size_t) g.n_vocab * g.n_apc);
+            ok = fread(g.mu.data(), sizeof(float), g.n_in, f) == (size_t) g.n_in &&
+                 fread(g.sd.data(), sizeof(float), g.n_in, f) == (size_t) g.n_in &&
+                 fread(g.pm.data(), sizeof(float), g.n_in, f) == (size_t) g.n_in &&
+                 fread(g.comp.data(), sizeof(float), g.comp.size(), f) == g.comp.size() &&
+                 fread(g.anchor.data(), sizeof(ggml_fp16_t), g.anchor.size(), f) == g.anchor.size();
+        }
+        fclose(f);
+        if (!ok) {
+            err = prefix + ".bin: not a gate file";
+            return false;
+        }
+        if (!g.model.load(prefix + ".txt", err) || g.model.n_features != g.n_pc + g.n_apc || !g.model.sigmoid) {
+            err = err.empty() ? prefix + ".txt: not a binary model of the gate's inputs" : err;
+            return false;
+        }
+        return true;
+    }
+
+    // P(the first drafted token accepted) for a draft at pos0 anchored on `anchor`, from the target's taps of the token
+    // before it (pos0 - 1, a row of the target's last batch); 1 when they are not at hand
+    double gate_p(llama_seq_id seq_id, llama_token anchor, llama_pos pos0) {
+        const auto & g = gate;
+        const auto & lr = gate_last[seq_id];
+        const llama_pos pos = pos0 - 1;
+        if (lr.beg_row < 0 || pos < lr.beg_pos || pos >= lr.beg_pos + lr.n_rows || anchor < 0 || anchor >= g.n_vocab) {
+            return 1.0;
+        }
+        gate_x.resize(g.n_in);
+        if (llama_get_layer_inp_dev_row(params.ctx_tgt, lr.beg_row + (pos - lr.beg_pos), gate_x.data(), g.n_in) != g.n_in) {
+            return 1.0;
+        }
+        gate_z.resize(g.n_in);
+        for (int32_t i = 0; i < g.n_in; ++i) {
+            gate_z[i] = (gate_x[i] - g.mu[i]) / g.sd[i] - g.pm[i];
+        }
+        double in[512];
+        GGML_ASSERT(g.n_pc + g.n_apc <= 512);
+        for (int32_t k = 0; k < g.n_pc; ++k) {
+            const float * c = g.comp.data() + (size_t) k * g.n_in;
+            float acc = 0.0f;
+            for (int32_t i = 0; i < g.n_in; ++i) {
+                acc += c[i] * gate_z[i];
+            }
+            in[k] = acc;
+        }
+        const ggml_fp16_t * a = g.anchor.data() + (size_t) anchor * g.n_apc;
+        for (int32_t j = 0; j < g.n_apc; ++j) {
+            in[g.n_pc + j] = ggml_fp16_to_fp32(a[j]);
+        }
+        const double p = g.model.predict(in);
+        // DIAG: LLAMA_SPEC_GATE_LOG=FILE, a line a decision (pos0, anchor, the inputs, p)
+        static FILE * gate_log = [] { const char * e = getenv("LLAMA_SPEC_GATE_LOG"); return e ? fopen(e, "a") : nullptr; }();
+        if (gate_log) {
+            fprintf(gate_log, "%d %d", (int) pos0, (int) anchor);
+            for (int32_t k = 0; k < g.n_pc + g.n_apc; ++k) {
+                fprintf(gate_log, " %.9g", in[k]);
+            }
+            fprintf(gate_log, " %.9g\n", p);
+            fflush(gate_log);
+        }
+        return p;
+    }
     bool      exit_on = false;
     struct exit_hist {
         std::vector<int> acc;            // the drafts accepted at each step of the request
         std::string      text;           // the request's committed text after its first token
         float            p1_last = 0.9f; // the last draft's first top-1 probability
         size_t           last_total = 0; // the committed tokens (prompt + the last one) at the last draft, 0: none yet
+        bool             skipped = false; // the entry gate skipped the last step's draft: its acceptance is unobserved
     };
     std::vector<exit_hist> exit_h;
     // --spec-draft-cap-model: the step's cap from the request's history alone (inkling-spec cap_export.py's 19 inputs:
@@ -1449,12 +1548,15 @@ struct common_speculative_impl_draft_dspark final : public common_speculative_im
     void hist_update(exit_hist & eh, const llama_tokens & toks, llama_token id_last, double * h) {
         const size_t total = toks.size() + 1;
         if (eh.last_total > 0 && total > eh.last_total) {
-            eh.acc.push_back((int) (total - eh.last_total) - 1);
+            if (!eh.skipped) {
+                eh.acc.push_back((int) (total - eh.last_total) - 1);
+            }
             for (size_t t = eh.last_total; t < total; ++t) {
                 eh.text += common_token_to_piece(params.ctx_dft, t < toks.size() ? toks[t] : id_last);
             }
         }
         eh.last_total = total;
+        eh.skipped = false;
         const std::vector<int> a = eh.acc.empty() ? std::vector<int>{ 3 } : eh.acc;
         const auto mean_last = [&](size_t n) {
             const size_t m = std::min(n, a.size());
@@ -1722,6 +1824,24 @@ struct common_speculative_impl_draft_dspark final : public common_speculative_im
                     this->params.exit_model.c_str(), exit_model.trees.size(), (double) this->params.exit_th);
         }
 
+        if (!this->params.gate.empty()) {
+            std::string err;
+            if (!gate_load(this->params.gate, err)) {
+                throw std::runtime_error("--spec-draft-gate: " + err);
+            }
+            if (!use_dev_features || gate.n_in != (int32_t) n_embd_enc) {
+                LOG_WRN("%s: --spec-draft-gate needs the target's features in its device buffer (%d inputs, %d here): off\n",
+                        __func__, gate.n_in, (int) n_embd_enc);
+            } else {
+                gate_on = true;
+                gate_last.assign(n_seq, gate_rows());
+                gate_streak.assign(n_seq, 0);
+                LOG_INF("%s: - entry gate %s: %d + %d components, %zu trees; a step below %.2f skips the drafter (at most %d in a row)\n",
+                        __func__, this->params.gate.c_str(), gate.n_pc, gate.n_apc, gate.model.trees.size(),
+                        (double) this->params.gate_th, this->params.gate_max_skips);
+            }
+        }
+
         if (!this->params.cap_model.empty()) {
             std::string err;
             if (!cap_model.load(this->params.cap_model, err) || cap_model.n_features != 19 || cap_model.sigmoid) {
@@ -1786,6 +1906,12 @@ protected:
             const size_t slot = (size_t) seq_id * ctx_rows + (size_t) pos % ctx_rows;
             std::memcpy(ctx_embd.data() + slot * (size_t) n_embd_dec, state + (size_t) i * n_embd_dec, (size_t) n_embd_dec * sizeof(float));
             ctx_pos[slot] = pos;
+        }
+    }
+
+    void note_injected(llama_seq_id seq_id, int32_t beg_row, int32_t n_rows, llama_pos beg_pos) override {
+        if (gate_on && seq_id >= 0 && (size_t) seq_id < gate_last.size()) {
+            gate_last[seq_id] = { beg_row, n_rows, beg_pos };
         }
     }
 
@@ -1897,6 +2023,20 @@ public:
                     }
                 }
             }
+            if (gate_on && dp.prompt) {
+                // the entry gate: a step unlikely to keep its first drafted token skips the drafter (a plain decode)
+                n_gate_steps++;
+                if (gate_streak[seq_id] < params.gate_max_skips && gate_p(seq_id, dp.id_last, dp.pos0) < params.gate_th) {
+                    gate_streak[seq_id]++;
+                    n_gate_skips++;
+                    if ((exit_on || cap_on) && (size_t) seq_id < exit_h.size()) {
+                        exit_h[seq_id].skipped = true;
+                    }
+                    continue;
+                }
+                gate_streak[seq_id] = 0;
+            }
+
             const int32_t n_block_tokens = n_draft + (sample_from_anchor ? 0 : 1);
 
             // all blocks share one decode: a block that does not fit in the draft context fails every sequence's draft
@@ -2204,6 +2344,9 @@ public:
         if (params.extend > 0) {
             LOG_INF("%s: --spec-draft-extend %d: %" PRId64 " drafts extended, %" PRId64 " tokens added\n", __func__,
                     params.extend, n_ext_steps, n_ext_tokens);
+        }
+        if (gate_on) {
+            LOG_INF("%s: --spec-draft-gate: %" PRId64 " of %" PRId64 " steps skipped the drafter\n", __func__, n_gate_skips, n_gate_steps);
         }
     }
 };
