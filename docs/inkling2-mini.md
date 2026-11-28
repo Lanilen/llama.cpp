@@ -566,6 +566,11 @@ Ti setup from 4,541 dispatches to 2,652):
   own guesses are.
 - **The target's confidence as an input to the exit:** in the same replay the exit gains nothing from it, and the
   cap model 0.4–1.0 points, before the replay's own optimism past the fourth position.
+- **A learned exit at the first token** (the same kind of model on the first position's candidates and the request's
+  history; held-out AUC 0.854, the top-1 probability alone 0.830): verifying no draft below 0.3 ran 1.2% faster at
+  temperature 0 and 1.6% at 1.0 on the 35 prompts, but 0.8% slower at both on 20 everyday-style requests (code
+  reviews, document summaries: 2.5% more steps at 1.4% less each) and 6% slower on the review request. A step that
+  verifies only the target's own token still costs 17.3–17.9 ms on the R9700.
 - **Upstream's n-gram drafts** (`ngram-simple`, `ngram-mod`) on the two everyday requests: 3–20% slower on the R9700
   and up to 12% on an RX 480. The answers copy too little of their prompts.
 
