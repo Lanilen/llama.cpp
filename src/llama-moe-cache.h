@@ -160,6 +160,9 @@ public:
 
     // hot spare mode: a copy of the selected experts ids of layer il that counts them when it is computed, nullptr if layer il is not cached
     ggml_tensor * record(ggml_context * ctx, int32_t il, ggml_tensor * ids) const;
+    // the same count from the host, for selections read back after the compute (LLAMA_OFFLOAD_PREFETCH's large batches)
+    bool records(int32_t il) const;
+    void record_host(int32_t il, const int32_t * ids, int64_t n_used, int64_t n_tokens);
 
     // hot spare mode: after a ubatch of n_tokens tokens, update the scores and refresh the resident experts
     // pos0: position of its first token (0 starts a new conversation), -1 = unknown; gen: 1 if it is generation (it

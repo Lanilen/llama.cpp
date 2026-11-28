@@ -1590,6 +1590,7 @@ void llm_graph_result::reset() {
     t_layer_inp.resize(LLAMA_MAX_LAYERS + 1);
     std::fill(t_layer_inp.begin(), t_layer_inp.end(), nullptr);
     t_moe_hidden.assign(LLAMA_MAX_LAYERS + 1, nullptr);
+    t_moe_picks.clear();
 
     t_sampled.clear();
     t_sampled_probs.clear();
@@ -3020,6 +3021,15 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
             cb(picks, "ffn_moe_picks", il);
             ggml_build_forward_expand(gf, picks);
         }
+    } else if (moe_cache != nullptr && moe_cache->records(il) && !getenv("LLAMA_OFFLOAD_PREFETCH_NO_PICKS")) {
+        // with the prefetch the selections stay on the device and are counted after the compute (llama_context::decode),
+        // so the restore after a released prompt knows its routing (without them the answers after it swapped ~20%
+        // more and ran 9-14% slower a step on Flash-Next)
+        ggml_tensor * picks = ggml_cont(ctx0, selected_experts);
+        cb(picks, "ffn_moe_picks_dev", il);
+        ggml_set_output(picks);
+        ggml_build_forward_expand(gf, picks);
+        res->t_moe_picks.push_back({ il, picks });
     }
 
     // lru mode: the experts of host-resident layers may be read from the MoE cache (see llama_moe_cache::build_lookup)

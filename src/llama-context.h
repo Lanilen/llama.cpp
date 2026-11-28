@@ -395,6 +395,7 @@ private:
     // populated when cparams.output_layer_inp[il] is true
     std::vector<buffer_view<float>> embd_layer_inp;
     std::vector<float> moe_hidden_buf; // the newest token's input of a layer the MoE predictor reads
+    std::vector<int32_t> moe_picks_buf; // LLAMA_OFFLOAD_PREFETCH: a layer's selections read back after the compute
 
     // LLAMA_WINDOW_TIMING: host time of the batches that output all their tokens, by step and length, printed when the context is freed
     // LLAMA_WINDOW_TIMING=2: the other batches too (a prompt's), as one more kind with their tokens

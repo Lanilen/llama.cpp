@@ -310,26 +310,18 @@ struct llama_moe_cache_rec {
     std::vector<float>    decayed; // [half-lives][n_expert] the selections weighted by 0.5^(age/half-life), the newest token has age 0
 };
 
-// hot spare mode: copies the selected experts ids [n_expert_used, n_tokens] and counts them, userdata is the llama_moe_cache_rec of the layer
-static void llama_moe_cache_record(ggml_tensor * dst, const ggml_tensor * a, int ith, int nth, void * userdata) {
-    GGML_UNUSED(nth);
-    // every thread of the CPU backend runs the op, one does the work
-    if (ith != 0) {
-        return;
-    }
-    auto & rec = *(llama_moe_cache_rec *) userdata;
+// counts the selected experts ids [n_used, n_tokens] (contiguous) of a ubatch into a layer's record
+static void llama_moe_cache_count(llama_moe_cache_rec & rec, const int32_t * ids, int64_t n_used, int64_t n_tokens) {
     auto & count = rec.count;
     const size_t n_hl = rec.half_lives.size();
     float w[8];
     GGML_ASSERT(n_hl <= 8);
-    int32_t * out = (int32_t *) dst->data;
-    for (int64_t i1 = 0; i1 < a->ne[1]; ++i1) {
+    for (int64_t i1 = 0; i1 < n_tokens; ++i1) {
         for (size_t k = 0; k < n_hl; ++k) {
-            w[k] = powf(0.5f, (float) (a->ne[1] - 1 - i1)/rec.half_lives[k]);
+            w[k] = powf(0.5f, (float) (n_tokens - 1 - i1)/rec.half_lives[k]);
         }
-        for (int64_t i0 = 0; i0 < a->ne[0]; ++i0) {
-            const int32_t id = *(const int32_t *) ((const char *) a->data + i0*a->nb[0] + i1*a->nb[1]);
-            out[i1*a->ne[0] + i0] = id;
+        for (int64_t i0 = 0; i0 < n_used; ++i0) {
+            const int32_t id = ids[i1*n_used + i0];
             if (id >= 0 && id < (int32_t) count.size()) {
                 count[id]++;
                 for (size_t k = 0; k < n_hl; ++k) {
@@ -338,6 +330,23 @@ static void llama_moe_cache_record(ggml_tensor * dst, const ggml_tensor * a, int
             }
         }
     }
+}
+
+// hot spare mode: copies the selected experts ids [n_expert_used, n_tokens] and counts them, userdata is the llama_moe_cache_rec of the layer
+static void llama_moe_cache_record(ggml_tensor * dst, const ggml_tensor * a, int ith, int nth, void * userdata) {
+    GGML_UNUSED(nth);
+    // every thread of the CPU backend runs the op, one does the work
+    if (ith != 0) {
+        return;
+    }
+    auto & rec = *(llama_moe_cache_rec *) userdata;
+    int32_t * out = (int32_t *) dst->data;
+    for (int64_t i1 = 0; i1 < a->ne[1]; ++i1) {
+        for (int64_t i0 = 0; i0 < a->ne[0]; ++i0) {
+            out[i1*a->ne[0] + i0] = *(const int32_t *) ((const char *) a->data + i0*a->nb[0] + i1*a->nb[1]);
+        }
+    }
+    llama_moe_cache_count(rec, out, a->ne[0], a->ne[1]);
 }
 
 // hot spare mode with a predictor: its count maps that decay, and their half-lives (see llama_moe_predictor::map_kind)
@@ -1760,6 +1769,17 @@ struct llama_moe_cache::impl {
             return nullptr;
         }
         return ggml_map_custom1(ctx, ids, llama_moe_cache_record, 1, &layers[il].rec);
+    }
+
+    bool records(int32_t il) const {
+        return mode == LLAMA_MOE_CACHE_MODE_HOT_SPARE && il >= 0 && il < (int32_t) layers.size() && layers[alias[il]].miss_map != nullptr;
+    }
+
+    void record_host(int32_t il, const int32_t * ids, int64_t n_used, int64_t n_tokens) {
+        if (!records(il)) {
+            return;
+        }
+        llama_moe_cache_count(layers[alias[il]].rec, ids, n_used, n_tokens);
     }
 
     void update(int64_t n_tokens, int64_t pos0, int gen) {
@@ -3538,6 +3558,14 @@ bool llama_moe_cache::get_hot_spare_maps(int32_t il, int64_t n_tokens, llama_moe
 
 ggml_tensor * llama_moe_cache::record(ggml_context * ctx, int32_t il, ggml_tensor * ids) const {
     return pimpl->record(ctx, il, ids);
+}
+
+bool llama_moe_cache::records(int32_t il) const {
+    return pimpl->records(il);
+}
+
+void llama_moe_cache::record_host(int32_t il, const int32_t * ids, int64_t n_used, int64_t n_tokens) {
+    pimpl->record_host(il, ids, n_used, n_tokens);
 }
 
 int64_t llama_moe_cache::max_hot_spare_batch() {
