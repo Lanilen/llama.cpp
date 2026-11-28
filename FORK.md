@@ -69,11 +69,12 @@ llama.cpp with its defaults to the fork's setup, on one request set per machine:
 | [`moe-tuning`](https://github.com/Lanilen/llama.cpp/tree/moe-tuning) | `moe-predictor` plus the CPU's expert op, larger prompts that keep the cache, faster expert copies for those that don't, the graph per batch length, and the tuning script's CPU and Vulkan stages | [docs/moe-hot-spare.md](docs/moe-hot-spare.md#the-cpus-experts), [tools/moe-trace](tools/moe-trace/README.md#tuning-a-machine) |
 | [`vk-rdna4`](https://github.com/Lanilen/llama.cpp/tree/vk-rdna4) | Vulkan matrix kernel tuning for RDNA4; it passes its tests, and the tuning continues | [docs/vk-rdna4.md](docs/vk-rdna4.md) |
 | [`vk-argmax`](https://github.com/Lanilen/llama.cpp/tree/vk-argmax) | a Vulkan ARGMAX for vocabulary-sized rows, and the CPU's index when the largest value repeats | [docs/inkling2-mini.md](docs/inkling2-mini.md#speculative-decoding-with-its-dspark-drafter) |
+| [`cpu-zen-pdep`](https://github.com/Lanilen/llama.cpp/tree/cpu-zen-pdep) | IQ1_S and IQ1_M on the CPUs of AMD Zen 1 and Zen 2 without pdep, microcoded there | [The CPU's experts](#the-cpus-experts) |
 | `master` | upstream, unchanged | |
 
 Each branch is upstream llama.cpp plus that part, kept up to date with upstream by merges, so a part can be used
 without the others. `moe-predictor` is stacked on `moe-hot-spare`, and `moe-tuning` on `moe-predictor`. `polaris`
-merges all six, and upstream changes taken before upstream merges them
+merges all seven, and upstream changes taken before upstream merges them
 ([The fork and upstream](#the-fork-and-upstream)). Inkling 2 Mini's drafting dictionary and learned exit (branch
 `dspark-mod`) and the released prompts' prefetch (`ti-prefill`) were built on `polaris` and live only there.
 
@@ -282,6 +283,12 @@ GB/s for the same kernels on weights already in the CPU's caches.
 - **`GOMP_SPINCOUNT=30000000`** (GCC's OpenMP, not this fork's setting): libgomp spins about 1 ms before its threads
   sleep, about the gap between two layers' CPU work, so they wake ~30 µs late every layer. This keeps them spinning
   ~32 ms, then they sleep.
+- **IQ1_S and IQ1_M on Zen 1 and Zen 2** (branch `cpu-zen-pdep`): their AVX2 dot products build the grid indices
+  with pdep, which these CPUs run in microcode, hundreds of cycles for these masks. A `-march=native` build there now
+  takes the plain lookups: on the 2600X, 8 experts of 2304 × 2304 at one token take 0.81 ms (IQ1_S) and 1.15 ms
+  (IQ1_M) against 11.5 and 16.4 ms, beside 0.67 ms for IQ2_XXS. Inkling 2 Mini GSQ-RCO Q2_K_XL (17 of its 48 gate/up
+  tensors are IQ1) with its experts on that CPU generates 7.7 tokens/s against 3.9, and 9.9 with a 900 MiB hot spare on
+  the 2600X + RX 460 2 GB.
 - **`GGML_CPU_OP_STATS=1`:** prints each CPU op's wall time, its threads' work, and the experts' GB/s by weight type,
   per batch size, at exit.
 

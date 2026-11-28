@@ -3,6 +3,18 @@
 What changed in the fork's `polaris` branch at each landing and each upstream merge, with the measurements that
 accepted it, newest first. [FORK.md](FORK.md) describes the fork as it is; this file is its history.
 
+## 2026-11-29: IQ1 on Zen 1 and Zen 2
+
+`polaris` a03733d85 → the merge of `cpu-zen-pdep` (3afee4a29, a branch of its own on upstream 8e23278c7). The AVX2
+IQ1_S and IQ1_M dot products used pdep whenever `__BMI2__` was defined; Zen 1 and Zen 2 run it in microcode, so a
+native build there skips it now (`__znver1__` / `__znver2__`). Measured on the 2600X + RX 460 2 GB with Inkling 2 Mini
+GSQ-RCO Q2_K_XL (ISTA-DASLab's 3-bit file: 17 of 48 gate/up tensors IQ1, experts on the CPU):
+- 8 experts of 2304 × 2304 at one token: IQ1_S 11.5 → 0.81 ms, IQ1_M 16.4 → 1.15 ms (IQ2_XXS 0.67 ms).
+- A one-token step 256 → 131 ms; with a 900 MiB hot spare 168 → 102 ms. llama-server: 3.9 → 7.7 tokens/s, 9.9 with
+  the hot spare (800 MiB: 9.6, with 100 MiB of the card free).
+- test-backend-ops, the RX 460 against the CPU on IQ1_S / IQ1_M: MUL_MAT 98/98, MUL_MAT_ID 8/8, GET_ROWS 16/16.
+  Other CPUs keep pdep (the 14600KF builds the same code as before).
+
 ## 2026-11-28: upstream merge 6 (to 8e23278c7) and the weekend's engine work
 
 `polaris` 4d5a0e84c → the merge of `start-skip` on 928002879. Upstream's 180 commits from f4f6f2e7d to 8e23278c7
