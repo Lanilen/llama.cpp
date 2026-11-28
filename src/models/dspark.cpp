@@ -227,7 +227,7 @@ ggml_tensor * llama_model_dflash::build_dspark_inp_block(const llm_graph_context
 // DSpark (DFlash + Markov & Confidence head): Markov bias on the draft logits, chained per block position
 // rnn_state: [n_embd, n_tokens] per-token state of the Inkling2 rnn head (see llama_batch_ext_select_n_embd_state)
 //   anchor row: f_rnn, an extra rnn input; draft row i: [uniform | 1/temp | 0...] of its draw
-//   each step draws its token at 1/temp (0: argmax) and packs [token, k, ids, probs] into h_nextn
+//   each step draws its token at 1/temp (0: argmax) and packs [token, k, ids, probs, logits] into h_nextn
 // softcap_after_bias: softcap(base + bias) instead of leaving the logits uncapped
 static void build_dspark_markov_head(llm_graph_context & g, const llama_model & model, ggml_tensor * tokens, ggml_tensor * hidden = nullptr,
         ggml_tensor * rnn_state = nullptr, bool softcap_after_bias = false) {
@@ -323,10 +323,11 @@ static void build_dspark_markov_head(llm_graph_context & g, const llama_model & 
 
     // the draws keep the top n_cand candidates, q of the verifier is their distribution
     const int64_t n_cand = std::min<int64_t>(64, n_vocab);
-    GGML_ASSERT(!rnn_state || 2 + 2*n_cand <= n_embd);
+    GGML_ASSERT(!rnn_state || 2 + 3*n_cand <= n_embd);
 
     // draw the token of block position i from softmax(top_k(col) * inv_temp), like the backend dist sampler
-    // returns [n_embd, n_blocks] packed rows [token, n_cand, ids, probs] and sets the next prev
+    // returns [n_embd, n_blocks] packed rows [token, n_cand, ids, probs, logits] (sorted by logit) and sets the next
+    // prev; the logits are the learned exit's inputs on a sampled draft
     const auto draw = [&](ggml_tensor * col, int64_t i, ggml_tensor *& next) {
         ggml_tensor * ids   = ggml_top_k(ctx0, col, n_cand); // [n_cand, n_blocks], unordered
         ggml_tensor * vals  = ggml_reshape_2d(ctx0, ggml_get_rows(ctx0, ggml_reshape_3d(ctx0, col, 1, n_vocab, n_blocks), ids), n_cand, n_blocks);
@@ -353,7 +354,7 @@ static void build_dspark_markov_head(llm_graph_context & g, const llama_model & 
         next = ggml_cast(ctx0, ggml_reshape_1d(ctx0, tok, n_blocks), GGML_TYPE_I32);
 
         ggml_tensor * k_col = ggml_fill(ctx0, ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, 1, n_blocks), (float) n_cand);
-        ggml_tensor * row   = ggml_concat(ctx0, ggml_concat(ctx0, ggml_concat(ctx0, tok, k_col, 0), ids_f, 0), probs, 0);
+        ggml_tensor * row   = ggml_concat(ctx0, ggml_concat(ctx0, ggml_concat(ctx0, ggml_concat(ctx0, tok, k_col, 0), ids_f, 0), probs, 0), vals, 0);
         return ggml_pad(ctx0, row, n_embd - row->ne[0], 0, 0, 0);
     };
 

@@ -1481,6 +1481,49 @@ struct common_speculative_impl_draft_dspark final : public common_speculative_im
 
     // a text's kind, as predictors2.kind on Python strings: newline, leading space, a digit, a letter, punctuation (not
     // alphanumeric, not space), its characters; an invalid UTF-8 byte is one replacement character (punctuation)
+    // the learned exit at drafted position j (0-based) from the position's candidate logits, sorted largest first
+    // (predictors2.pos_feats): fills ex[0..14] and returns true when the draft stops before token id; otherwise
+    // records the top candidate's p in ex_top1. Greedy drafts draft the top candidate, sampled drafts the drawn one.
+    bool exit_stop(double * ex, const std::vector<double> & l, std::vector<double> & ex_top1, int32_t j, llama_token id,
+                   llama_pos pos0) {
+        double z = 0.0;
+        for (double v : l) {
+            z += std::exp(v - l[0]);
+        }
+        double ent = 0.0;
+        for (double v : l) {
+            const double q = std::exp(v - l[0]) / z;
+            ent -= q > 0.0 ? q * std::log(q) : 0.0;
+        }
+        const double p0 = 1.0 / z, p1 = l.size() > 1 ? std::exp(l[1] - l[0]) / z : 0.0;
+        if (exit_on && j >= 1) {
+            double mn = 1.0, lp = 0.0;
+            for (double q : ex_top1) {
+                mn = std::min(mn, q);
+                lp += std::log(std::max(q, 1e-6));
+            }
+            ex[0] = p0; ex[1] = p0 - p1; ex[2] = ent; ex[3] = l[0]; ex[4] = l.size() > 1 ? l[0] - l[1] : 10.0;
+            ex[5] = mn; ex[6] = lp; ex[7] = ex_top1.back(); ex[8] = j;
+            exit_kind(common_token_to_piece(params.ctx_dft, id), ex + 9);
+            const double q = exit_model.predict(ex);
+            // DIAG: LLAMA_SPEC_EXIT_LOG=FILE, a line a decision (pos0, j, the 33 inputs, the probability)
+            static FILE * exit_log = [] { const char * f = getenv("LLAMA_SPEC_EXIT_LOG"); return f ? fopen(f, "a") : nullptr; }();
+            if (exit_log) {
+                fprintf(exit_log, "%d %d", (int) pos0, j);
+                for (int k = 0; k < 33; ++k) {
+                    fprintf(exit_log, " %.9g", ex[k]);
+                }
+                fprintf(exit_log, " %.9g\n", q);
+                fflush(exit_log);
+            }
+            if (q < params.exit_th) {
+                return true;
+            }
+        }
+        ex_top1.push_back(p0);
+        return false;
+    }
+
     static void exit_kind(const std::string & s, double * o) {
         bool nl = false, sp = false, dig = false, alpha = false, punct = false;
         int n = 0;
@@ -1879,6 +1922,16 @@ public:
             // bonus-anchor drafts read the mask positions only, like DFlash
             const int32_t i_draft_beg = sample_from_anchor ? 0 : 1;
 
+            // the learned exit: the request's history first (the tokens committed since the last draft: the accepted
+            // drafts and the target's correction), then the position's inputs as each token is drafted
+            double ex[33] = {};
+            std::vector<double> ex_top1; // each drafted position's top-1 probability
+            exit_hist * eh = (exit_on || cap_on) && dp.prompt && (size_t) seq_id < exit_h.size() ? &exit_h[seq_id] : nullptr;
+            if (eh) {
+                std::copy(hist_x[seq_id].begin(), hist_x[seq_id].end(), ex + 15); // computed before the draft
+                ex[32] = dp.temp > 0.0f ? 1.0 : 0.0;
+            }
+
             if (sampled[seq_id]) {
                 // the tokens the graph drew, and the distribution q each one was drawn from
                 const float * draws = llama_get_embeddings_nextn(ctx_dft);
@@ -1888,9 +1941,17 @@ public:
                     const int32_t n_cand = (int32_t) row[1];
 
                     // without a confidence head: after the first token, stop where the most likely candidate (the
-                    // first, sorted) is below p_min
-                    if (!has_conf_head && params.p_min > 0.0f && !result.empty() && row[2 + n_cand] < params.p_min) {
+                    // first, sorted) is below p_min, unless the learned exit decides
+                    if (!has_conf_head && !exit_on && params.p_min > 0.0f && !result.empty() && row[2 + n_cand] < params.p_min) {
                         break;
+                    }
+                    if (eh) {
+                        // the exit's inputs as on a greedy draft: the top 10 candidates' logits (the row's last
+                        // n_cand values, sorted), the drawn token's kind
+                        std::vector<double> l(row + 2 + 2 * n_cand, row + 2 + 2 * n_cand + std::min<int32_t>(10, n_cand));
+                        if (exit_stop(ex, l, ex_top1, (int32_t) result.size(), (llama_token) row[0], dp.pos0)) {
+                            break;
+                        }
                     }
 
                     auto & q = dp.result_q->emplace_back();
@@ -1900,6 +1961,9 @@ public:
                         q.push_back({ (llama_token) row[2 + k], std::log(p), p });
                     }
                     result.push_back((llama_token) row[0]);
+                }
+                if (eh && !ex_top1.empty()) {
+                    eh->p1_last = (float) ex_top1[0];
                 }
                 if (result.size() < (size_t) params.n_min) {
                     result.clear();
@@ -1912,16 +1976,6 @@ public:
             // drafter's top-1 probability)
             const float * conf = params.p_min > 0.0f && has_conf_head ? llama_get_embeddings_nextn(ctx_dft) : nullptr;
             const bool stop_top1 = params.p_min > 0.0f && !has_conf_head && !exit_on;
-
-            // the learned exit: the request's history first (the tokens committed since the last draft: the accepted
-            // drafts and the target's correction), then the position's inputs as each token is drafted
-            double ex[33] = {};
-            std::vector<double> ex_top1; // each drafted position's top-1 probability
-            exit_hist * eh = (exit_on || cap_on) && dp.prompt && (size_t) seq_id < exit_h.size() ? &exit_h[seq_id] : nullptr;
-            if (eh) {
-                std::copy(hist_x[seq_id].begin(), hist_x[seq_id].end(), ex + 15); // computed before the draft
-                ex[32] = dp.temp > 0.0f ? 1.0 : 0.0;
-            }
 
             for (int32_t i = i_draft_beg; i < n_block_tokens; ++i) {
                 const int32_t idx = beg + i;
@@ -1943,49 +1997,15 @@ public:
                 const llama_token id = cur_p->data[0].id;
 
                 if (eh) {
-                    // the position's inputs (predictors2.pos_feats): the candidates' softmax (sorted by logit), the
-                    // earlier positions' top-1, the position, the drafted token's kind
+                    // the position's inputs: the candidates' logits, sorted
                     std::vector<double> l(cur_p->size);
                     for (size_t k = 0; k < cur_p->size; ++k) {
                         l[k] = cur_p->data[k].logit;
                     }
                     std::sort(l.begin(), l.end(), std::greater<double>());
-                    double z = 0.0;
-                    for (double v : l) {
-                        z += std::exp(v - l[0]);
+                    if (exit_stop(ex, l, ex_top1, (int32_t) result.size(), id, dp.pos0)) {
+                        break;
                     }
-                    double ent = 0.0;
-                    for (double v : l) {
-                        const double q = std::exp(v - l[0]) / z;
-                        ent -= q > 0.0 ? q * std::log(q) : 0.0;
-                    }
-                    const double p0 = 1.0 / z, p1 = l.size() > 1 ? std::exp(l[1] - l[0]) / z : 0.0;
-                    const int32_t j = (int32_t) result.size();
-                    if (exit_on && j >= 1) {
-                        double mn = 1.0, lp = 0.0;
-                        for (double q : ex_top1) {
-                            mn = std::min(mn, q);
-                            lp += std::log(std::max(q, 1e-6));
-                        }
-                        ex[0] = p0; ex[1] = p0 - p1; ex[2] = ent; ex[3] = l[0]; ex[4] = l.size() > 1 ? l[0] - l[1] : 10.0;
-                        ex[5] = mn; ex[6] = lp; ex[7] = ex_top1.back(); ex[8] = j;
-                        exit_kind(common_token_to_piece(ctx_dft, id), ex + 9);
-                        const double q = exit_model.predict(ex);
-                        // DIAG: LLAMA_SPEC_EXIT_LOG=FILE, a line a decision (pos0, j, the 33 inputs, the probability)
-                        static FILE * exit_log = [] { const char * f = getenv("LLAMA_SPEC_EXIT_LOG"); return f ? fopen(f, "a") : nullptr; }();
-                        if (exit_log) {
-                            fprintf(exit_log, "%d %d", (int) dp.pos0, j);
-                            for (double v : ex) {
-                                fprintf(exit_log, " %.9g", v);
-                            }
-                            fprintf(exit_log, " %.9g\n", q);
-                            fflush(exit_log);
-                        }
-                        if (q < params.exit_th) {
-                            break;
-                        }
-                    }
-                    ex_top1.push_back(p0);
                 }
 
                 if (stop_top1 && !result.empty()) {
