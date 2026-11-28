@@ -1749,6 +1749,11 @@ struct common_speculative_impl_draft_dspark final : public common_speculative_im
             /* .nextn_masked     = */ !has_markov_context,
         });
 
+        LOG_INF("%s: - drafts at a temperature above 0: %s%s\n", __func__,
+                this->params.probabilistic ? "sampled, verified by rejection sampling" : "greedy (the argmax), verified by match",
+                this->params.probabilistic ? (exit_sampled_on ? ", stopped by the sampled exit" :
+                        this->params.p_min > 0.0f ? ", stopped at p-min" : ", NO stop (each runs to n-max)") : "");
+
         if (this->params.extend > 0) {
             // the chained pass fills the block past n-max: the draft can reach n-max + extend tokens
             this->params.extend = std::max(0, std::min(this->params.extend, block_size - 1 - this->params.n_max));

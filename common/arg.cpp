@@ -902,6 +902,18 @@ static bool common_params_parse_ex(int argc, char ** argv, common_params_context
     postprocess_cpu_params(params.speculative.draft.cpuparams,       &params.cpuparams);
     postprocess_cpu_params(params.speculative.draft.cpuparams_batch, &params.cpuparams_batch);
 
+    // DSpark samples its drafts by default when the target samples on the backend (-bs: the rejection reads its
+    // probabilities in place) and something stops a sampled draft (an exit trained on them, or p-min): without a stop
+    // each one runs to n-max (-2..-5% on the RTX 4070 Ti). --spec-draft-sampling decides when given.
+    if (!params.speculative.draft.probabilistic_set) {
+        auto & d = params.speculative.draft;
+        const auto & ts = params.speculative.types;
+        const bool dspark = std::find(ts.begin(), ts.end(), COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK) != ts.end();
+        if (dspark && params.sampling.backend_sampling && (!d.exit_model_sampled.empty() || d.p_min > 0.0f)) {
+            d.probabilistic = true;
+        }
+    }
+
     // default the mmproj device to the global device selection if not set explicitly with -mmdev
     if (params.mmproj_use_gpu && params.mmproj_device == nullptr && !params.devices.empty()) {
         params.mmproj_device = params.devices.front();
@@ -4550,10 +4562,11 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
     ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_SPEC_DRAFT_BACKEND_SAMPLING"));
     add_opt(common_arg(
         {"--spec-draft-sampling"}, "{greedy,probabilistic}",
-        string_format("how the draft is sampled: greedy takes its argmax, probabilistic samples it and has "
-                      "the target verify by rejection sampling (default: %s)",
-                      params.speculative.draft.probabilistic ? "probabilistic" : "greedy"),
+        "how the draft is sampled: greedy takes its argmax, probabilistic samples it and has the target verify by "
+        "rejection sampling (default: probabilistic for DSpark with -bs and a stop for sampled drafts, "
+        "--spec-draft-exit-model-sampled or --spec-draft-p-min > 0; else greedy)",
         [](common_params & params, const std::string & value) {
+            params.speculative.draft.probabilistic_set = true;
             if (value == "greedy") {
                 params.speculative.draft.probabilistic = false;
             } else if (value == "probabilistic") {

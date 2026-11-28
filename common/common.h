@@ -365,6 +365,7 @@ struct common_params_speculative_draft {
     bool backend_sampling = true; // offload draft sampling to the backend (default: on)
 
     bool probabilistic = false; // sample the draft and verify by rejection, instead of argmax and match
+    bool probabilistic_set = false; // --spec-draft-sampling was given (else DSpark decides, see common_params_parse)
 
     common_params_model mparams;
 
