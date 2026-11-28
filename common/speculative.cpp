@@ -3811,7 +3811,8 @@ common_params common_base_params_to_speculative(const common_params & params) {
         });
     if (has_block_draft) {
         // per-seq output positions: DFlash decodes anchor + n_max masks (n_max + 1); DSpark n_max -> +1 covers both
-        const int32_t per_seq = std::max(1, params_spec.n_max + 1);
+        // a DSpark chained pass (--spec-draft-extend) decodes the block past n_max
+        const int32_t per_seq = std::max(1, params_spec.n_max + std::max(0, params_spec.extend) + 1);
         result.n_outputs_max = params.n_parallel * per_seq;
         if (params_spec.backend_sampling) {
             result.n_outputs_max_per_seq = per_seq;
