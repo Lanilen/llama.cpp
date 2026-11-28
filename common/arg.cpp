@@ -4485,6 +4485,21 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_SPEC_DRAFT_EXIT_THRESHOLD"));
     add_opt(common_arg(
+        {"--spec-draft-exit-model-sampled"}, "FNAME",
+        "DSpark with --spec-draft-exit-model: the exit model for sampled drafts (--spec-draft-sampling probabilistic at a "
+        "temperature above 0), trained on rejection sampling's acceptance; greedy drafts keep --spec-draft-exit-model",
+        [](common_params & params, const std::string & value) {
+            params.speculative.draft.exit_model_sampled = value;
+        }
+    ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_SPEC_DRAFT_EXIT_MODEL_SAMPLED"));
+    add_opt(common_arg(
+        {"--spec-draft-exit-threshold-sampled"}, "P",
+        string_format("with --spec-draft-exit-model-sampled: its threshold (default: %.2f)", (double) params.speculative.draft.exit_th_sampled),
+        [](common_params & params, const std::string & value) {
+            params.speculative.draft.exit_th_sampled = std::stof(value);
+        }
+    ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_SPEC_DRAFT_EXIT_THRESHOLD_SAMPLED"));
+    add_opt(common_arg(
         {"--spec-draft-extend"}, "N",
         string_format("DSpark with --spec-draft-exit-model: a draft of --spec-draft-n-max tokens that the exit keeps whole, "
                       "with --spec-draft-extend-gate, gets up to N more from a second drafter pass of its block, each "

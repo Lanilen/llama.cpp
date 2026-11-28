@@ -355,6 +355,8 @@ struct common_params_speculative_draft {
     int32_t     dict_fam_slots = 8192; // MoD: slots for the families, in blocks of 256 (least recently used out)
     std::string exit_model;          // DSpark: a learned exit (LightGBM text model, lgbm-tiny.h) in place of the top-1 stop
     float       exit_th = 0.5f;      // DSpark: stop a draft before a position whose exit-model probability is below this
+    std::string exit_model_sampled;  // DSpark: the exit for sampled drafts (--spec-draft-sampling probabilistic), else exit_model
+    float       exit_th_sampled = 0.5f; // DSpark: its threshold
     std::string cap_model;           // DSpark: a learned cap (LightGBM text model) of each step's draft length, up to n_max
     int32_t     cap_delta = 2;       // DSpark: the cap = the cap model's prediction (rounded) + this
     int32_t     extend = 0;          // DSpark + exit model: up to this many more tokens from a chained pass after a draft kept whole
