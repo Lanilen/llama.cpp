@@ -1234,6 +1234,11 @@ extern "C" {
     // never read. Graphs built with and without it are not reused for each other.
     LLAMA_API void llama_set_inject_skip_swa(struct llama_context * ctx, bool value);
 
+    // A chained DSpark draft (--spec-draft-extend): while n > 0, rows 1..n of every block in a draft batch hold the
+    // tokens the first pass drafted, and the Markov chain reads them as the previous tokens of the rows after them.
+    // Graphs built with different n are not reused for each other.
+    LLAMA_API void llama_set_dspark_forced(struct llama_context * ctx, int32_t n);
+
     // The end of the prompt about to be read (its last position + 1), for the MoE cache: with --moe-cache-resize its
     // start predictor skips a prompt whose later batches release the cache anyway
     LLAMA_API void llama_set_prompt_end(struct llama_context * ctx, llama_pos end);

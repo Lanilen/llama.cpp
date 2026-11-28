@@ -300,6 +300,13 @@ static void build_dspark_markov_head(llm_graph_context & g, const llama_model & 
     ggml_tensor * prev = ggml_view_2d(ctx0, tokens, 1, n_blocks, token_stride, 0);
     prev = ggml_cont_1d(ctx0, prev, n_blocks);
 
+    // a chained draft (llama_set_dspark_forced): rows 1..n_forced hold the tokens the first pass drafted, and each is the
+    // previous token of the row after it in place of that row's own pick
+    const int64_t n_forced = std::min<int64_t>(g.cparams.dspark_n_forced, block_drafts - 1);
+    const auto token_row = [&](int64_t i) {
+        return ggml_cont_1d(ctx0, ggml_view_2d(ctx0, tokens, 1, n_blocks, token_stride, i*tokens->nb[0]), n_blocks);
+    };
+
     const int64_t n_embd = g.hparams.n_embd;
 
     // n_rows values from offset off of the state at block position i, [n_rows, n_blocks]
@@ -459,7 +466,15 @@ static void build_dspark_markov_head(llm_graph_context & g, const llama_model & 
             cat_conf = cat_conf ? ggml_concat(ctx0, cat_conf, conf, 1) : conf;
         }
 
-        if (rnn_state) {
+        if (i >= 1 && i <= n_forced) {
+            // a drafted row: its token is the next row's previous token (its draw is not read)
+            if (rnn_state) {
+                ggml_tensor * unused = nullptr;
+                ggml_tensor * packed = draw(col, i, unused);
+                cat_draw = cat_draw ? ggml_concat(ctx0, cat_draw, packed, 1) : packed;
+            }
+            prev = token_row(i);
+        } else if (rnn_state) {
             ggml_tensor * packed = draw(col, i, prev);
             cat_draw = cat_draw ? ggml_concat(ctx0, cat_draw, packed, 1) : packed;
         } else if (i + 1 < block_drafts) {

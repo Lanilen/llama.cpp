@@ -2079,6 +2079,10 @@ void llama_context::set_inject_skip_swa(bool value) {
     cparams.inject_skip_swa = value;
 }
 
+void llama_context::set_dspark_forced(int32_t n) {
+    cparams.dspark_n_forced = std::max(0, n);
+}
+
 void llama_context::set_prompt_end(llama_pos end) {
     if (moe_cache) {
         moe_cache->set_prompt_end(end);
@@ -5624,6 +5628,10 @@ void llama_set_nextn_layer_offset(llama_context * ctx, int32_t offset) {
 
 void llama_set_inject_skip_swa(llama_context * ctx, bool value) {
     ctx->set_inject_skip_swa(value);
+}
+
+void llama_set_dspark_forced(llama_context * ctx, int32_t n) {
+    ctx->set_dspark_forced(n);
 }
 
 void llama_set_prompt_end(llama_context * ctx, llama_pos end) {

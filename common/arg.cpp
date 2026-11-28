@@ -4485,6 +4485,23 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_SPEC_DRAFT_EXIT_THRESHOLD"));
     add_opt(common_arg(
+        {"--spec-draft-extend"}, "N",
+        string_format("DSpark with --spec-draft-exit-model: a draft of --spec-draft-n-max tokens that the exit keeps whole, "
+                      "with --spec-draft-extend-gate, gets up to N more from a second drafter pass of its block, each "
+                      "decided by the exit (default: %d, off)", params.speculative.draft.extend),
+        [](common_params & params, int value) {
+            params.speculative.draft.extend = std::max(0, value);
+        }
+    ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_SPEC_DRAFT_EXTEND"));
+    add_opt(common_arg(
+        {"--spec-draft-extend-gate"}, "P",
+        string_format("with --spec-draft-extend: extend only a draft whose exit probabilities multiply to at least P, the "
+                      "exit's chance that every drafted token is accepted (default: %.2f)", (double) params.speculative.draft.extend_gate),
+        [](common_params & params, const std::string & value) {
+            params.speculative.draft.extend_gate = std::stof(value);
+        }
+    ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_SPEC_DRAFT_EXTEND_GATE"));
+    add_opt(common_arg(
         {"--spec-draft-dict-families"}, "FNAME",
         "MoD: the family of each token (line i holds token i's family id, -1 for none, e.g. clusters of the output head's "
         "rows): an answer token outside the dictionary brings its family's tokens into a block of the family slots, the "
