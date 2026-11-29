@@ -1482,6 +1482,8 @@ struct ggml_backend_vk_context {
     size_t prealloc_logged_size = 0;
     vk_buffer read_staging;
     size_t    read_staging_used = 0;
+    // an asynchronous write from memory that is not pinned went through sync_staging and waits for the next synchronization
+    bool      sync_staging_write_pending = false;
     std::vector<std::shared_ptr<std::vector<struct vk_staging_memcpy>>> event_out_memcpys;
     vk::Fence fence, almost_ready_fence;
     bool submit_pending {};

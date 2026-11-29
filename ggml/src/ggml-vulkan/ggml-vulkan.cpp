@@ -907,6 +907,7 @@ static vk_command_buffer* ggml_vk_create_cmd_buffer(vk_device& device, vk_comman
 }
 
 static bool vk_host_timing_enabled = getenv("GGML_VK_HOST_TIMING") != nullptr;
+static const bool vk_fast_async_input = !getenv("GGML_VK_FAST_ASYNC_INPUT") || atoi(getenv("GGML_VK_FAST_ASYNC_INPUT")) != 0;
 // GGML_VK_SPIN_WAIT=N: when the host synchronizes an event, poll its semaphore for up to N us before blocking on it. A
 // blocking wait returns through an interrupt and the scheduler, tens of us after the device is done; a model split
 // between the device and the CPU waits like that once a layer.
@@ -15227,6 +15228,12 @@ static void ggml_backend_vk_set_tensor_2d_async(ggml_backend_t backend, ggml_ten
     bool ret = ggml_vk_buffer_write_2d_async(cpy_ctx, buf, dst_offset, data, stride_data, stride_tensor, size, n_copies);
 
     if (!ret) {
+        // sync_staging holds one write at a time: one still waiting for its memcpy is synchronized first
+        if (ctx->sync_staging_write_pending) {
+            ggml_vk_synchronize(ctx);
+            cpy_ctx = ggml_vk_async_on_transfer_queue(ctx, size*n_copies) ? ggml_vk_get_transfer_ctx(ctx) : ggml_vk_get_compute_ctx(ctx);
+        }
+        ctx->sync_staging_write_pending = true;
         const size_t staging_size = size * n_copies;
         ggml_vk_ensure_sync_staging_buffer(ctx, staging_size);
         ggml_vk_sync_buffers(nullptr, cpy_ctx);
@@ -15505,6 +15512,7 @@ void ggml_vk_synchronize(ggml_backend_vk_context * ctx) {
         ctx->compute_ctx.reset();
     }
     ctx->read_staging_used = 0;
+    ctx->sync_staging_write_pending = false;
 }
 
 static void ggml_backend_vk_synchronize(ggml_backend_t backend) {
@@ -18733,7 +18741,8 @@ static void ggml_backend_vk_device_get_props(ggml_backend_dev_t dev, struct ggml
         /* .buffer_from_host_ptr  = */ false,
         /* .events                = */ true,
         /* .mmap_support          = */ !ctx->is_integrated_gpu,
-        /* .fast_async_host_input = */ false,
+        // the scheduler queues a split's host inputs and synchronizes once, not once an input (GGML_VK_FAST_ASYNC_INPUT=0: one at a time)
+        /* .fast_async_host_input = */ vk_fast_async_input,
     };
 }
 
