@@ -1875,6 +1875,19 @@ struct common_speculative_impl_draft_dspark final : public common_speculative_im
                 this->params.probabilistic ? (exit_sampled_on ? ", stopped by the sampled exit" :
                         this->params.p_min > 0.0f ? ", stopped at p-min" : ", NO stop (each runs to n-max)") : "");
 
+        // a named exit model decides its drafts: --spec-draft-p-min stops only sampled drafts without one of their own
+        if (this->params.p_min > 0.0f && !has_conf_head) {
+            const bool greedy_unused  = exit_on;
+            const bool sampled_unused = !this->params.probabilistic || exit_sampled_on;
+            if (greedy_unused && sampled_unused) {
+                LOG_WRN("%s: --spec-draft-p-min %.2f is unused: the exit model%s decide%s every draft\n", __func__,
+                        (double) this->params.p_min, exit_sampled_on ? "s" : "", exit_sampled_on ? "" : "s");
+            } else if (greedy_unused) {
+                LOG_WRN("%s: --spec-draft-p-min %.2f stops only the sampled drafts (no --spec-draft-exit-model-sampled); "
+                        "the exit model decides greedy ones\n", __func__, (double) this->params.p_min);
+            }
+        }
+
         if (this->params.extend > 0) {
             // the chained pass fills the block past n-max: the draft can reach n-max + extend tokens
             this->params.extend = std::max(0, std::min(this->params.extend, block_size - 1 - this->params.n_max));
