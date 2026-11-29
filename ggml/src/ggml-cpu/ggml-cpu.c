@@ -3765,6 +3765,7 @@ static int ggml_cpu_try_fuse_ops(
 // counted) and op, the op's wall time as thread 0 sees it (its barrier included), its threads' own work, and for
 // MUL_MAT_ID the distinct experts it computes and the bytes of their weights; a table on stderr at exit
 #define GGML_CPU_OPS_KEYS 17   // batches of 1..16 tokens, then 17 or more
+#define GGML_CPU_OPS_NOMMID GGML_CPU_OPS_KEYS   // graphs without a MUL_MAT_ID (the output head's split)
 struct ggml_cpu_op_stat {
     uint64_t calls, threads, wall, work_max, work_sum, experts, bytes;
 };
@@ -3772,21 +3773,27 @@ static struct {
     int     on;         // -1: not read yet
     int     key;        // the current graph's batch size key, -1: not counted
     int64_t t_call;     // when the current graph was handed to the threads
-    uint64_t graphs[GGML_CPU_OPS_KEYS], graph_wall[GGML_CPU_OPS_KEYS], wake[GGML_CPU_OPS_KEYS];
-    struct ggml_cpu_op_stat op[GGML_CPU_OPS_KEYS][GGML_OP_COUNT];
-    struct ggml_cpu_op_stat mmid[GGML_CPU_OPS_KEYS][GGML_TYPE_COUNT];   // MUL_MAT_ID by the type of its weights
+    int64_t skip;       // GGML_CPU_OP_STATS_SKIP: graphs left to leave out (first uses: page faults, re-lays)
+    uint64_t graphs[GGML_CPU_OPS_KEYS + 1], graph_wall[GGML_CPU_OPS_KEYS + 1], wake[GGML_CPU_OPS_KEYS + 1];
+    struct ggml_cpu_op_stat op[GGML_CPU_OPS_KEYS + 1][GGML_OP_COUNT];
+    struct ggml_cpu_op_stat mmid[GGML_CPU_OPS_KEYS + 1][GGML_TYPE_COUNT];   // MUL_MAT_ID by the type of its weights
     int64_t start[2][GGML_MAX_N_THREADS], work[2][GGML_MAX_N_THREADS];   // by node parity, so a node's values survive
     uint8_t seen[1 << 14];                                               // until thread 0 reads them after the barrier
 } g_cpu_ops = { .on = -1 };
 
 static void ggml_cpu_op_stats_print(void) {
-    for (int k = 0; k < GGML_CPU_OPS_KEYS; ++k) {
+    for (int k = 0; k <= GGML_CPU_OPS_KEYS; ++k) {
         const uint64_t g = g_cpu_ops.graphs[k];
         if (g == 0) {
             continue;
         }
-        fprintf(stderr, "cpu op stats, batches of %d%s tokens: %" PRIu64 " graphs, %.1f us a graph, of which %.1f us before the threads start\n",
-                k + 1, k + 1 == GGML_CPU_OPS_KEYS ? "+" : "", g, (double) g_cpu_ops.graph_wall[k] / g, (double) g_cpu_ops.wake[k] / g);
+        if (k == GGML_CPU_OPS_NOMMID) {
+            fprintf(stderr, "cpu op stats, graphs without MUL_MAT_ID: %" PRIu64 " graphs, %.1f us a graph, of which %.1f us before the threads start\n",
+                    g, (double) g_cpu_ops.graph_wall[k] / g, (double) g_cpu_ops.wake[k] / g);
+        } else {
+            fprintf(stderr, "cpu op stats, batches of %d%s tokens: %" PRIu64 " graphs, %.1f us a graph, of which %.1f us before the threads start\n",
+                    k + 1, k + 1 == GGML_CPU_OPS_KEYS ? "+" : "", g, (double) g_cpu_ops.graph_wall[k] / g, (double) g_cpu_ops.wake[k] / g);
+        }
         fprintf(stderr, "  %-16s %6s %9s %9s %9s %9s | %8s %8s %8s %8s\n", "op (us a graph)", "calls", "wall", "work max",
                 "work mean", "wait", "experts", "MiB", "GB/s wall", "GB/s max");
         for (int o = 0; o < GGML_OP_COUNT + GGML_TYPE_COUNT; ++o) {
@@ -3816,6 +3823,7 @@ static void ggml_cpu_op_stats_print(void) {
 static bool ggml_cpu_op_stats_on(void) {
     if (g_cpu_ops.on < 0) {
         g_cpu_ops.on = getenv("GGML_CPU_OP_STATS") != NULL;
+        g_cpu_ops.skip = getenv("GGML_CPU_OP_STATS_SKIP") ? atoll(getenv("GGML_CPU_OP_STATS_SKIP")) : 0;
         if (g_cpu_ops.on) {
             atexit(ggml_cpu_op_stats_print);
         }
@@ -3823,7 +3831,7 @@ static bool ggml_cpu_op_stats_on(void) {
     return g_cpu_ops.on;
 }
 
-// the batch size key of a graph, from its first MUL_MAT_ID (ids are [n_expert_used, n_tokens]), -1 without one
+// the batch size key of a graph, from its first MUL_MAT_ID (ids are [n_expert_used, n_tokens]), GGML_CPU_OPS_NOMMID without one
 static int ggml_cpu_op_stats_key(const struct ggml_cgraph * cgraph) {
     for (int i = 0; i < cgraph->n_nodes; ++i) {
         const struct ggml_tensor * node = cgraph->nodes[i];
@@ -3832,7 +3840,7 @@ static int ggml_cpu_op_stats_key(const struct ggml_cgraph * cgraph) {
             return (int) (n < GGML_CPU_OPS_KEYS ? n - 1 : GGML_CPU_OPS_KEYS - 1);
         }
     }
-    return -1;
+    return GGML_CPU_OPS_NOMMID;
 }
 
 // thread 0, before a MUL_MAT_ID: its distinct experts and their bytes
@@ -3870,6 +3878,9 @@ static void ggml_cpu_op_stats_node(const struct ggml_tensor * node, int par, int
         wmax = MAX(wmax, g_cpu_ops.work[par][t]);
         wsum += g_cpu_ops.work[par][t];
         smax = MAX(smax, g_cpu_ops.start[par][t]);
+    }
+    if (node->op == GGML_OP_MUL_MAT) {
+        st->bytes += ggml_nbytes(node->src[0]);
     }
     st->calls++;
     st->threads  += nth;
@@ -4226,6 +4237,10 @@ enum ggml_status ggml_graph_compute(struct ggml_cgraph * cgraph, struct ggml_cpl
     if (ggml_cpu_op_stats_on()) {
         g_cpu_ops.key    = ggml_cpu_op_stats_key(cgraph);
         g_cpu_ops.t_call = ggml_time_us();
+        if (g_cpu_ops.skip > 0) {
+            g_cpu_ops.skip--;
+            g_cpu_ops.key = -1;
+        }
     }
 
     bool disposable_threadpool = false;
