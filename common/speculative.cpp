@@ -1148,6 +1148,9 @@ protected:
     // LiliCorr and the Inkling2 DSpark keep context features from h_nextn; the other heads only need the KV cache
     // called after the injection of a chunk, while h_nextn still holds the context features of batch_inject
     virtual void store_context_features(llama_seq_id /*seq_id*/, int32_t /*n_chunk*/) {}
+    // after a sequence's rows of a target batch were injected from the target's device buffer: rows beg_row ..
+    // beg_row + n_rows - 1 of that batch hold positions beg_pos ..
+    virtual void note_injected(llama_seq_id /*seq_id*/, int32_t /*beg_row*/, int32_t /*n_rows*/, llama_pos /*beg_pos*/) {}
 
 public:
     ~common_speculative_impl_draft_dflash() override {
@@ -1287,6 +1290,7 @@ public:
                         return false;
                     }
                     store_context_features(seq_id, n_chunk);
+                    note_injected(seq_id, i_batch_beg[seq_id], n_rows, batch_in.tokens[i_batch_beg[seq_id]].pos[0]);
                     continue;
                 }
 
@@ -1428,12 +1432,109 @@ struct common_speculative_impl_draft_dspark final : public common_speculative_im
     // --spec-draft-exit-model: the learned exit, its inputs as inkling-spec/exit_export.py builds them from the oracle
     // logs (33: the position's 15, the request's history 17, the temperature)
     lgbm_tiny exit_model;
+    lgbm_tiny exit_model_sampled; // --spec-draft-exit-model-sampled: the exit for sampled drafts (else exit_model)
+    bool      exit_sampled_on = false;
+
+    // --spec-draft-gate PREFIX: the entry gate (inkling-spec gate_export.py). PREFIX.bin: int32 magic 'EGT1', n_in (the
+    // taps: the target's injected layer inputs, n_embd_enc), n_pc, n_apc, n_vocab; float mu[n_in], sd[n_in], pm[n_in] (the
+    // taps' standardization, then the PCA mean), comp[n_pc][n_in]; f16 anchor[n_vocab][n_apc] (each token's embedding
+    // projected). PREFIX.txt: LightGBM over the n_pc + n_apc components -> P(the first drafted token accepted).
+    struct entry_gate {
+        int32_t n_in = 0, n_pc = 0, n_apc = 0, n_vocab = 0;
+        std::vector<float>       mu, sd, pm, comp;
+        std::vector<ggml_fp16_t> anchor;
+        lgbm_tiny                model;
+    } gate;
+    bool gate_on = false;
+    struct gate_rows { int32_t beg_row = -1, n_rows = 0; llama_pos beg_pos = -1; };
+    std::vector<gate_rows> gate_last;  // per sequence: where its rows were in the target's last batch
+    std::vector<int32_t>   gate_streak; // per sequence: steps skipped in a row
+    std::vector<float>     gate_x, gate_z;
+    int64_t n_gate_steps = 0, n_gate_skips = 0;
+
+    bool gate_load(const std::string & prefix, std::string & err) {
+        FILE * f = fopen((prefix + ".bin").c_str(), "rb");
+        if (!f) {
+            err = "cannot open " + prefix + ".bin";
+            return false;
+        }
+        int32_t h[5] = {};
+        bool ok = fread(h, sizeof(int32_t), 5, f) == 5 && h[0] == 0x31544745; // 'EGT1'
+        auto & g = gate;
+        if (ok) {
+            g.n_in = h[1]; g.n_pc = h[2]; g.n_apc = h[3]; g.n_vocab = h[4];
+            g.mu.resize(g.n_in); g.sd.resize(g.n_in); g.pm.resize(g.n_in);
+            g.comp.resize((size_t) g.n_pc * g.n_in);
+            g.anchor.resize((size_t) g.n_vocab * g.n_apc);
+            ok = fread(g.mu.data(), sizeof(float), g.n_in, f) == (size_t) g.n_in &&
+                 fread(g.sd.data(), sizeof(float), g.n_in, f) == (size_t) g.n_in &&
+                 fread(g.pm.data(), sizeof(float), g.n_in, f) == (size_t) g.n_in &&
+                 fread(g.comp.data(), sizeof(float), g.comp.size(), f) == g.comp.size() &&
+                 fread(g.anchor.data(), sizeof(ggml_fp16_t), g.anchor.size(), f) == g.anchor.size();
+        }
+        fclose(f);
+        if (!ok) {
+            err = prefix + ".bin: not a gate file";
+            return false;
+        }
+        if (!g.model.load(prefix + ".txt", err) || g.model.n_features != g.n_pc + g.n_apc || !g.model.sigmoid) {
+            err = err.empty() ? prefix + ".txt: not a binary model of the gate's inputs" : err;
+            return false;
+        }
+        return true;
+    }
+
+    // P(the first drafted token accepted) for a draft at pos0 anchored on `anchor`, from the target's taps of the token
+    // before it (pos0 - 1, a row of the target's last batch); 1 when they are not at hand
+    double gate_p(llama_seq_id seq_id, llama_token anchor, llama_pos pos0) {
+        const auto & g = gate;
+        const auto & lr = gate_last[seq_id];
+        const llama_pos pos = pos0 - 1;
+        if (lr.beg_row < 0 || pos < lr.beg_pos || pos >= lr.beg_pos + lr.n_rows || anchor < 0 || anchor >= g.n_vocab) {
+            return 1.0;
+        }
+        gate_x.resize(g.n_in);
+        if (llama_get_layer_inp_dev_row(params.ctx_tgt, lr.beg_row + (pos - lr.beg_pos), gate_x.data(), g.n_in) != g.n_in) {
+            return 1.0;
+        }
+        gate_z.resize(g.n_in);
+        for (int32_t i = 0; i < g.n_in; ++i) {
+            gate_z[i] = (gate_x[i] - g.mu[i]) / g.sd[i] - g.pm[i];
+        }
+        double in[512];
+        GGML_ASSERT(g.n_pc + g.n_apc <= 512);
+        for (int32_t k = 0; k < g.n_pc; ++k) {
+            const float * c = g.comp.data() + (size_t) k * g.n_in;
+            float acc = 0.0f;
+            for (int32_t i = 0; i < g.n_in; ++i) {
+                acc += c[i] * gate_z[i];
+            }
+            in[k] = acc;
+        }
+        const ggml_fp16_t * a = g.anchor.data() + (size_t) anchor * g.n_apc;
+        for (int32_t j = 0; j < g.n_apc; ++j) {
+            in[g.n_pc + j] = ggml_fp16_to_fp32(a[j]);
+        }
+        const double p = g.model.predict(in);
+        // DIAG: LLAMA_SPEC_GATE_LOG=FILE, a line a decision (pos0, anchor, the inputs, p)
+        static FILE * gate_log = [] { const char * e = getenv("LLAMA_SPEC_GATE_LOG"); return e ? fopen(e, "a") : nullptr; }();
+        if (gate_log) {
+            fprintf(gate_log, "%d %d", (int) pos0, (int) anchor);
+            for (int32_t k = 0; k < g.n_pc + g.n_apc; ++k) {
+                fprintf(gate_log, " %.9g", in[k]);
+            }
+            fprintf(gate_log, " %.9g\n", p);
+            fflush(gate_log);
+        }
+        return p;
+    }
     bool      exit_on = false;
     struct exit_hist {
         std::vector<int> acc;            // the drafts accepted at each step of the request
         std::string      text;           // the request's committed text after its first token
         float            p1_last = 0.9f; // the last draft's first top-1 probability
         size_t           last_total = 0; // the committed tokens (prompt + the last one) at the last draft, 0: none yet
+        bool             skipped = false; // the entry gate skipped the last step's draft: its acceptance is unobserved
     };
     std::vector<exit_hist> exit_h;
     // --spec-draft-cap-model: the step's cap from the request's history alone (inkling-spec cap_export.py's 19 inputs:
@@ -1447,12 +1548,15 @@ struct common_speculative_impl_draft_dspark final : public common_speculative_im
     void hist_update(exit_hist & eh, const llama_tokens & toks, llama_token id_last, double * h) {
         const size_t total = toks.size() + 1;
         if (eh.last_total > 0 && total > eh.last_total) {
-            eh.acc.push_back((int) (total - eh.last_total) - 1);
+            if (!eh.skipped) {
+                eh.acc.push_back((int) (total - eh.last_total) - 1);
+            }
             for (size_t t = eh.last_total; t < total; ++t) {
                 eh.text += common_token_to_piece(params.ctx_dft, t < toks.size() ? toks[t] : id_last);
             }
         }
         eh.last_total = total;
+        eh.skipped = false;
         const std::vector<int> a = eh.acc.empty() ? std::vector<int>{ 3 } : eh.acc;
         const auto mean_last = [&](size_t n) {
             const size_t m = std::min(n, a.size());
@@ -1481,6 +1585,53 @@ struct common_speculative_impl_draft_dspark final : public common_speculative_im
 
     // a text's kind, as predictors2.kind on Python strings: newline, leading space, a digit, a letter, punctuation (not
     // alphanumeric, not space), its characters; an invalid UTF-8 byte is one replacement character (punctuation)
+    // the learned exit at drafted position j (0-based) from the position's candidate logits, sorted largest first
+    // (predictors2.pos_feats): fills ex[0..14] and returns true when the draft stops before token id; otherwise
+    // records the top candidate's p in ex_top1. Greedy drafts draft the top candidate, sampled drafts the drawn one.
+    bool exit_stop(double * ex, const std::vector<double> & l, std::vector<double> & ex_top1, int32_t j, llama_token id,
+                   llama_pos pos0, double * q_out = nullptr, bool sampled = false) {
+        double z = 0.0;
+        for (double v : l) {
+            z += std::exp(v - l[0]);
+        }
+        double ent = 0.0;
+        for (double v : l) {
+            const double q = std::exp(v - l[0]) / z;
+            ent -= q > 0.0 ? q * std::log(q) : 0.0;
+        }
+        const double p0 = 1.0 / z, p1 = l.size() > 1 ? std::exp(l[1] - l[0]) / z : 0.0;
+        if (exit_on && j >= 1) {
+            double mn = 1.0, lp = 0.0;
+            for (double q : ex_top1) {
+                mn = std::min(mn, q);
+                lp += std::log(std::max(q, 1e-6));
+            }
+            ex[0] = p0; ex[1] = p0 - p1; ex[2] = ent; ex[3] = l[0]; ex[4] = l.size() > 1 ? l[0] - l[1] : 10.0;
+            ex[5] = mn; ex[6] = lp; ex[7] = ex_top1.back(); ex[8] = j;
+            exit_kind(common_token_to_piece(params.ctx_dft, id), ex + 9);
+            const bool   own = sampled && exit_sampled_on;
+            const double q   = own ? exit_model_sampled.predict(ex) : exit_model.predict(ex);
+            if (q_out) {
+                *q_out = q;
+            }
+            // DIAG: LLAMA_SPEC_EXIT_LOG=FILE, a line a decision (pos0, j, the 33 inputs, the probability)
+            static FILE * exit_log = [] { const char * f = getenv("LLAMA_SPEC_EXIT_LOG"); return f ? fopen(f, "a") : nullptr; }();
+            if (exit_log) {
+                fprintf(exit_log, "%d %d", (int) pos0, j);
+                for (int k = 0; k < 33; ++k) {
+                    fprintf(exit_log, " %.9g", ex[k]);
+                }
+                fprintf(exit_log, " %.9g\n", q);
+                fflush(exit_log);
+            }
+            if (q < (own ? params.exit_th_sampled : params.exit_th)) {
+                return true;
+            }
+        }
+        ex_top1.push_back(p0);
+        return false;
+    }
+
     static void exit_kind(const std::string & s, double * o) {
         bool nl = false, sp = false, dig = false, alpha = false, punct = false;
         int n = 0;
@@ -1658,6 +1809,15 @@ struct common_speculative_impl_draft_dspark final : public common_speculative_im
                         (err.empty() ? "not a binary model of the 33 exit inputs" : err));
             }
             exit_on = true;
+            if (!this->params.exit_model_sampled.empty()) {
+                if (!exit_model_sampled.load(this->params.exit_model_sampled, err) || exit_model_sampled.n_features != 33 || !exit_model_sampled.sigmoid) {
+                    throw std::runtime_error("--spec-draft-exit-model-sampled " + this->params.exit_model_sampled + ": " +
+                            (err.empty() ? "not a binary model of the 33 exit inputs" : err));
+                }
+                exit_sampled_on = true;
+                LOG_INF("%s: - exit model for sampled drafts %s: %zu trees, threshold %.2f\n", __func__,
+                        this->params.exit_model_sampled.c_str(), exit_model_sampled.trees.size(), (double) this->params.exit_th_sampled);
+            }
             exit_h.assign(n_seq, exit_hist());
             hist_x.assign(n_seq, {});
             LOG_INF("%s: - exit model %s: %zu trees, a draft stops before a later position whose probability is below %.2f\n", __func__,
@@ -1690,6 +1850,56 @@ struct common_speculative_impl_draft_dspark final : public common_speculative_im
             /* .dev_features     = */ true,
             /* .nextn_masked     = */ !has_markov_context,
         });
+
+        // after init(): it decides use_dev_features
+        if (!this->params.gate.empty()) {
+            std::string err;
+            if (!gate_load(this->params.gate, err)) {
+                throw std::runtime_error("--spec-draft-gate: " + err);
+            }
+            if (!use_dev_features || gate.n_in != (int32_t) n_embd_enc) {
+                LOG_WRN("%s: --spec-draft-gate needs the target's features in its device buffer (%d inputs, %d here): off\n",
+                        __func__, gate.n_in, (int) n_embd_enc);
+            } else {
+                gate_on = true;
+                gate_last.assign(n_seq, gate_rows());
+                gate_streak.assign(n_seq, 0);
+                LOG_INF("%s: - entry gate %s: %d + %d components, %zu trees; a step below %.2f skips the drafter (at most %d in a row)\n",
+                        __func__, this->params.gate.c_str(), gate.n_pc, gate.n_apc, gate.model.trees.size(),
+                        (double) this->params.gate_th, this->params.gate_max_skips);
+            }
+        }
+
+        LOG_INF("%s: - drafts at a temperature above 0: %s%s\n", __func__,
+                this->params.probabilistic ? "sampled, verified by rejection sampling" : "greedy (the argmax), verified by match",
+                this->params.probabilistic ? (exit_sampled_on ? ", stopped by the sampled exit" :
+                        this->params.p_min > 0.0f ? ", stopped at p-min" : ", NO stop (each runs to n-max)") : "");
+
+        // a named exit model decides its drafts: --spec-draft-p-min stops only sampled drafts without one of their own
+        if (this->params.p_min > 0.0f && !has_conf_head) {
+            const bool greedy_unused  = exit_on;
+            const bool sampled_unused = !this->params.probabilistic || exit_sampled_on;
+            if (greedy_unused && sampled_unused) {
+                LOG_WRN("%s: --spec-draft-p-min %.2f is unused: the exit model%s decide%s every draft\n", __func__,
+                        (double) this->params.p_min, exit_sampled_on ? "s" : "", exit_sampled_on ? "" : "s");
+            } else if (greedy_unused) {
+                LOG_WRN("%s: --spec-draft-p-min %.2f stops only the sampled drafts (no --spec-draft-exit-model-sampled); "
+                        "the exit model decides greedy ones\n", __func__, (double) this->params.p_min);
+            }
+        }
+
+        if (this->params.extend > 0) {
+            // the chained pass fills the block past n-max: the draft can reach n-max + extend tokens
+            this->params.extend = std::max(0, std::min(this->params.extend, block_size - 1 - this->params.n_max));
+            if (!exit_on || sample_from_anchor || this->params.extend == 0) {
+                LOG_WRN("%s: --spec-draft-extend needs --spec-draft-exit-model, a block past --spec-draft-n-max and no bonus anchor: off\n", __func__);
+                this->params.extend = 0;
+            } else {
+                this->n_max = this->params.n_max + this->params.extend;
+                LOG_INF("%s: - extend: a draft of %d kept whole with P(all accepted) >= %.2f gets up to %d more tokens from a chained pass\n",
+                        __func__, this->params.n_max, (double) this->params.extend_gate, this->params.extend);
+            }
+        }
     }
 
 protected:
@@ -1710,6 +1920,12 @@ protected:
             const size_t slot = (size_t) seq_id * ctx_rows + (size_t) pos % ctx_rows;
             std::memcpy(ctx_embd.data() + slot * (size_t) n_embd_dec, state + (size_t) i * n_embd_dec, (size_t) n_embd_dec * sizeof(float));
             ctx_pos[slot] = pos;
+        }
+    }
+
+    void note_injected(llama_seq_id seq_id, int32_t beg_row, int32_t n_rows, llama_pos beg_pos) override {
+        if (gate_on && seq_id >= 0 && (size_t) seq_id < gate_last.size()) {
+            gate_last[seq_id] = { beg_row, n_rows, beg_pos };
         }
     }
 
@@ -1821,6 +2037,20 @@ public:
                     }
                 }
             }
+            if (gate_on && dp.prompt) {
+                // the entry gate: a step unlikely to keep its first drafted token skips the drafter (a plain decode)
+                n_gate_steps++;
+                if (gate_streak[seq_id] < params.gate_max_skips && gate_p(seq_id, dp.id_last, dp.pos0) < params.gate_th) {
+                    gate_streak[seq_id]++;
+                    n_gate_skips++;
+                    if ((exit_on || cap_on) && (size_t) seq_id < exit_h.size()) {
+                        exit_h[seq_id].skipped = true;
+                    }
+                    continue;
+                }
+                gate_streak[seq_id] = 0;
+            }
+
             const int32_t n_block_tokens = n_draft + (sample_from_anchor ? 0 : 1);
 
             // all blocks share one decode: a block that does not fit in the draft context fails every sequence's draft
@@ -1863,159 +2093,274 @@ public:
             return;
         }
 
+        // read every block; a confident draft may then get more tokens from a chained pass (--spec-draft-extend)
+        std::vector<read_state> rs(n_seq);
         for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
             if (i_block_beg[seq_id] < 0) {
                 continue;
             }
             auto & dp = dparams[seq_id];
-
-            const int32_t beg            = i_block_beg[seq_id];
-            const int32_t n_block_tokens = n_block[seq_id];
-
-            auto * smpl = smpls[seq_id].get();
-
-            auto & result = *dp.result;
-
-            // bonus-anchor drafts read the mask positions only, like DFlash
-            const int32_t i_draft_beg = sample_from_anchor ? 0 : 1;
-
-            if (sampled[seq_id]) {
-                // the tokens the graph drew, and the distribution q each one was drawn from
-                const float * draws = llama_get_embeddings_nextn(ctx_dft);
-                GGML_ASSERT(draws && "DSpark draws missing from h_nextn");
-                for (int32_t i = i_draft_beg; i < n_block_tokens; ++i) {
-                    const float * row = draws + (size_t) (beg + i) * n_embd_dec;
-                    const int32_t n_cand = (int32_t) row[1];
-
-                    // without a confidence head: after the first token, stop where the most likely candidate (the
-                    // first, sorted) is below p_min
-                    if (!has_conf_head && params.p_min > 0.0f && !result.empty() && row[2 + n_cand] < params.p_min) {
-                        break;
-                    }
-
-                    auto & q = dp.result_q->emplace_back();
-                    q.reserve(n_cand);
-                    for (int32_t k = 0; k < n_cand; ++k) {
-                        const float p = row[2 + n_cand + k];
-                        q.push_back({ (llama_token) row[2 + k], std::log(p), p });
-                    }
-                    result.push_back((llama_token) row[0]);
-                }
-                if (result.size() < (size_t) params.n_min) {
-                    result.clear();
-                    dp.result_q->clear();
-                }
-                continue;
-            }
-
-            // DSpark: read from the first draft slot, truncate below the confidence threshold (its head, or else the
-            // drafter's top-1 probability)
-            const float * conf = params.p_min > 0.0f && has_conf_head ? llama_get_embeddings_nextn(ctx_dft) : nullptr;
-            const bool stop_top1 = params.p_min > 0.0f && !has_conf_head && !exit_on;
+            auto & r  = rs[seq_id];
+            r.on      = true;
+            r.sampled = sampled[seq_id];
 
             // the learned exit: the request's history first (the tokens committed since the last draft: the accepted
             // drafts and the target's correction), then the position's inputs as each token is drafted
-            double ex[33] = {};
-            std::vector<double> ex_top1; // each drafted position's top-1 probability
-            exit_hist * eh = (exit_on || cap_on) && dp.prompt && (size_t) seq_id < exit_h.size() ? &exit_h[seq_id] : nullptr;
-            if (eh) {
-                std::copy(hist_x[seq_id].begin(), hist_x[seq_id].end(), ex + 15); // computed before the draft
-                ex[32] = dp.temp > 0.0f ? 1.0 : 0.0;
+            r.eh = (exit_on || cap_on) && dp.prompt && (size_t) seq_id < exit_h.size() ? &exit_h[seq_id] : nullptr;
+            if (r.eh) {
+                std::copy(hist_x[seq_id].begin(), hist_x[seq_id].end(), r.ex + 15); // computed before the draft
+                r.ex[32] = dp.temp > 0.0f ? 1.0 : 0.0;
             }
 
-            for (int32_t i = i_draft_beg; i < n_block_tokens; ++i) {
-                const int32_t idx = beg + i;
+            // bonus-anchor drafts read the mask positions only, like DFlash
+            read_block(seq_id, dp, i_block_beg[seq_id], sample_from_anchor ? 0 : 1, n_block[seq_id], r);
+        }
 
-                if (conf && conf[(size_t) idx * n_embd_dec] < params.p_min) {
+        if (params.extend > 0 && exit_on && !sample_from_anchor) {
+            extend_drafts(dparams, rs);
+        }
+
+        for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
+            auto & r = rs[seq_id];
+            if (!r.on) {
+                continue;
+            }
+            auto & dp = dparams[seq_id];
+            if (r.eh && !r.ex_top1.empty()) {
+                r.eh->p1_last = (float) r.ex_top1[0];
+            }
+            if (dp.result->size() < (size_t) params.n_min) {
+                dp.result->clear();
+                if (r.sampled) {
+                    dp.result_q->clear();
+                }
+            }
+        }
+    }
+
+private:
+    // a sequence's draft as it is read: the exit's inputs, each position's top-1 p, its running P(all accepted)
+    struct read_state {
+        bool                on      = false;
+        bool                sampled = false;
+        bool                stopped = false; // the exit (or p-min, or the confidence head) cut the draft
+        double              ex[33]  = {};
+        std::vector<double> ex_top1;
+        exit_hist *         eh      = nullptr;
+        double              p_all   = 1.0;   // the product of the exit's probabilities at the kept positions
+        bool                exit_used = false; // the exit decided the draft's positions (p_all means something)
+    };
+
+    // --spec-draft-extend: the steps extended and the tokens they added, for the log at exit
+    int64_t n_ext_steps  = 0;
+    int64_t n_ext_tokens = 0;
+
+    // rows i_from..i_to-1 of the block at batch row beg: the drafted tokens into dp's result (and q, for a sampled draft)
+    void read_block(llama_seq_id seq_id, common_speculative_draft_params & dp, int32_t beg, int32_t i_from, int32_t i_to,
+                    read_state & r) {
+        auto * ctx_dft = params.ctx_dft;
+        auto & result  = *dp.result;
+
+        if (r.sampled) {
+            // the tokens the graph drew, and the distribution q each one was drawn from
+            const float * draws = llama_get_embeddings_nextn(ctx_dft);
+            GGML_ASSERT(draws && "DSpark draws missing from h_nextn");
+            for (int32_t i = i_from; i < i_to; ++i) {
+                const float * row = draws + (size_t) (beg + i) * n_embd_dec;
+                const int32_t n_cand = (int32_t) row[1];
+
+                // without a confidence head: after the first token, stop where the most likely candidate (the
+                // first, sorted) is below p_min, unless an exit trained on sampled drafts decides (the greedy one's
+                // probabilities run low on rejection sampling's acceptance: it lost to the p-min stop)
+                const bool use_exit = r.eh && exit_sampled_on;
+                if (!has_conf_head && !use_exit && params.p_min > 0.0f && !result.empty() && row[2 + n_cand] < params.p_min) {
+                    r.stopped = true;
                     break;
                 }
-
-                common_sampler_sample(smpl, ctx_dft, idx, true);
-
-                const auto * cur_p = common_sampler_get_candidates(smpl, true);
-
-                for (int k = 0; k < std::min(3, (int) cur_p->size); ++k) {
-                    LOG_DBG(" - seq_id %d, draft candidate %3d, pos %3d: %6d (%8.3f) '%s'\n",
-                            seq_id, k, i, cur_p->data[k].id, cur_p->data[k].p,
-                            common_token_to_piece(ctx_dft, cur_p->data[k].id).c_str());
-                }
-
-                const llama_token id = cur_p->data[0].id;
-
-                if (eh) {
-                    // the position's inputs (predictors2.pos_feats): the candidates' softmax (sorted by logit), the
-                    // earlier positions' top-1, the position, the drafted token's kind
-                    std::vector<double> l(cur_p->size);
-                    for (size_t k = 0; k < cur_p->size; ++k) {
-                        l[k] = cur_p->data[k].logit;
-                    }
-                    std::sort(l.begin(), l.end(), std::greater<double>());
-                    double z = 0.0;
-                    for (double v : l) {
-                        z += std::exp(v - l[0]);
-                    }
-                    double ent = 0.0;
-                    for (double v : l) {
-                        const double q = std::exp(v - l[0]) / z;
-                        ent -= q > 0.0 ? q * std::log(q) : 0.0;
-                    }
-                    const double p0 = 1.0 / z, p1 = l.size() > 1 ? std::exp(l[1] - l[0]) / z : 0.0;
-                    const int32_t j = (int32_t) result.size();
-                    if (exit_on && j >= 1) {
-                        double mn = 1.0, lp = 0.0;
-                        for (double q : ex_top1) {
-                            mn = std::min(mn, q);
-                            lp += std::log(std::max(q, 1e-6));
-                        }
-                        ex[0] = p0; ex[1] = p0 - p1; ex[2] = ent; ex[3] = l[0]; ex[4] = l.size() > 1 ? l[0] - l[1] : 10.0;
-                        ex[5] = mn; ex[6] = lp; ex[7] = ex_top1.back(); ex[8] = j;
-                        exit_kind(common_token_to_piece(ctx_dft, id), ex + 9);
-                        const double q = exit_model.predict(ex);
-                        // DIAG: LLAMA_SPEC_EXIT_LOG=FILE, a line a decision (pos0, j, the 33 inputs, the probability)
-                        static FILE * exit_log = [] { const char * f = getenv("LLAMA_SPEC_EXIT_LOG"); return f ? fopen(f, "a") : nullptr; }();
-                        if (exit_log) {
-                            fprintf(exit_log, "%d %d", (int) dp.pos0, j);
-                            for (double v : ex) {
-                                fprintf(exit_log, " %.9g", v);
-                            }
-                            fprintf(exit_log, " %.9g\n", q);
-                            fflush(exit_log);
-                        }
-                        if (q < params.exit_th) {
-                            break;
-                        }
-                    }
-                    ex_top1.push_back(p0);
-                }
-
-                if (stop_top1 && !result.empty()) {
-                    // the candidates are the backend's top 10 by logit, their p not always filled: a softmax over them
-                    float lmax = cur_p->data[0].logit;
-                    for (size_t k = 1; k < cur_p->size; ++k) {
-                        lmax = std::max(lmax, cur_p->data[k].logit);
-                    }
-                    double z = 0.0;
-                    for (size_t k = 0; k < cur_p->size; ++k) {
-                        z += std::exp((double) cur_p->data[k].logit - lmax);
-                    }
-                    const double p_top = 1.0 / z; // the largest logit's share
-                    if (p_top < params.p_min) {
+                if (use_exit) {
+                    r.exit_used = true;
+                    // the exit's inputs as on a greedy draft: the top 10 candidates' logits (the row's last n_cand
+                    // values, sorted), the drawn token's kind
+                    std::vector<double> l(row + 2 + 2 * n_cand, row + 2 + 2 * n_cand + std::min<int32_t>(10, n_cand));
+                    double q = 1.0;
+                    if (exit_stop(r.ex, l, r.ex_top1, (int32_t) result.size(), (llama_token) row[0], dp.pos0, &q, true)) {
+                        r.stopped = true;
                         break;
                     }
+                    r.p_all *= q;
                 }
 
-                common_sampler_accept(smpl, id, true);
+                auto & q = dp.result_q->emplace_back();
+                q.reserve(n_cand);
+                for (int32_t k = 0; k < n_cand; ++k) {
+                    const float p = row[2 + n_cand + k];
+                    q.push_back({ (llama_token) row[2 + k], std::log(p), p });
+                }
+                result.push_back((llama_token) row[0]);
+            }
+            return;
+        }
 
-                result.push_back(id);
+        auto * smpl = smpls[seq_id].get();
+
+        // DSpark: read from the first draft slot, truncate below the confidence threshold (its head, or else the
+        // drafter's top-1 probability)
+        const float * conf = params.p_min > 0.0f && has_conf_head ? llama_get_embeddings_nextn(ctx_dft) : nullptr;
+        const bool stop_top1 = params.p_min > 0.0f && !has_conf_head && !exit_on;
+
+        for (int32_t i = i_from; i < i_to; ++i) {
+            const int32_t idx = beg + i;
+
+            if (conf && conf[(size_t) idx * n_embd_dec] < params.p_min) {
+                r.stopped = true;
+                break;
             }
 
-            if (eh && !ex_top1.empty()) {
-                eh->p1_last = (float) ex_top1[0];
+            common_sampler_sample(smpl, ctx_dft, idx, true);
+
+            const auto * cur_p = common_sampler_get_candidates(smpl, true);
+
+            for (int k = 0; k < std::min(3, (int) cur_p->size); ++k) {
+                LOG_DBG(" - seq_id %d, draft candidate %3d, pos %3d: %6d (%8.3f) '%s'\n",
+                        seq_id, k, i, cur_p->data[k].id, cur_p->data[k].p,
+                        common_token_to_piece(ctx_dft, cur_p->data[k].id).c_str());
             }
 
-            if (result.size() < (size_t) params.n_min) {
-                result.clear();
+            const llama_token id = cur_p->data[0].id;
+
+            if (r.eh) {
+                // the position's inputs: the candidates' logits, sorted
+                std::vector<double> l(cur_p->size);
+                for (size_t k = 0; k < cur_p->size; ++k) {
+                    l[k] = cur_p->data[k].logit;
+                }
+                std::sort(l.begin(), l.end(), std::greater<double>());
+                double q = 1.0;
+                r.exit_used = exit_on;
+                if (exit_stop(r.ex, l, r.ex_top1, (int32_t) result.size(), id, dp.pos0, &q)) {
+                    r.stopped = true;
+                    break;
+                }
+                r.p_all *= q;
             }
+
+            if (stop_top1 && !result.empty()) {
+                // the candidates are the backend's top 10 by logit, their p not always filled: a softmax over them
+                float lmax = cur_p->data[0].logit;
+                for (size_t k = 1; k < cur_p->size; ++k) {
+                    lmax = std::max(lmax, cur_p->data[k].logit);
+                }
+                double z = 0.0;
+                for (size_t k = 0; k < cur_p->size; ++k) {
+                    z += std::exp((double) cur_p->data[k].logit - lmax);
+                }
+                const double p_top = 1.0 / z; // the largest logit's share
+                if (p_top < params.p_min) {
+                    r.stopped = true;
+                    break;
+                }
+            }
+
+            common_sampler_accept(smpl, id, true);
+
+            result.push_back(id);
+        }
+    }
+
+    // --spec-draft-extend K: a draft of n-max tokens that the exit kept whole, with P(all accepted) at least
+    // --spec-draft-extend-gate, gets up to K more from a second pass of its block with the drafted tokens in rows
+    // 1..n-max (llama_set_dspark_forced: the Markov chain reads them as the previous tokens). The block's mask rows see
+    // only the anchor and their position, so the new rows are what a longer block drafts at those positions, paid for
+    // only on the steps that pass the gate; the exit decides each of them as in any draft.
+    void extend_drafts(common_speculative_draft_params_vec & dparams, std::vector<read_state> & rs) {
+        auto * ctx_dft = params.ctx_dft;
+        const int32_t m = params.n_max;
+        const int32_t k = std::min(params.extend, block_size - 1 - m);
+        if (k <= 0) {
+            return;
+        }
+        const int32_t n_rows = 1 + m + k;
+
+        batch.clear();
+        block_state.clear();
+
+        std::vector<int32_t> beg(n_seq, -1);
+        for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
+            auto & r = rs[seq_id];
+            if (!r.on || r.stopped || !r.eh || !r.exit_used) {
+                continue;
+            }
+            auto & dp = dparams[seq_id];
+            const auto & result = *dp.result;
+            if ((int32_t) result.size() != m || m + k > dp.n_max || r.p_all < params.extend_gate) {
+                continue;
+            }
+            if ((uint64_t) dp.pos0 + n_rows > llama_n_ctx_seq(ctx_dft)) {
+                continue;
+            }
+            const float * state = has_markov_context ? get_context_state(seq_id, dp.pos0 - 1) : nullptr;
+            if (has_markov_context && !state) {
+                continue;
+            }
+
+            // the first pass stored its block in the draft's memory: the chained block takes the same positions
+            llama_memory_seq_rm(llama_get_memory(ctx_dft), seq_id, dp.pos0, -1);
+
+            beg[seq_id] = batch.size();
+            for (int32_t i = 0; i < n_rows; ++i) {
+                const llama_token tok = i == 0 ? dp.id_last : i <= m ? result[i - 1] : mask_token_id;
+                const int32_t idx = batch.add(tok, dp.pos0 + i, seq_id, true);
+                if (state) {
+                    GGML_ASSERT(block_state.size() + n_embd_dec <= block_state.capacity());
+                    float * row = block_state.data() + block_state.size();
+                    if (i == 0) {
+                        block_state.insert(block_state.end(), state, state + n_embd_dec);
+                    } else {
+                        block_state.resize(block_state.size() + n_embd_dec, 0.0f);
+                        if (r.sampled) {
+                            // the graph reads the block's temperature from its first draft row, drafted or not
+                            const float u = i > m ? (float) std::uniform_real_distribution<double>(0.0, 1.0)(draw_rng[seq_id]) : 0.5f;
+                            row[0] = std::min(u, std::nextafter(1.0f, 0.0f));
+                            row[1] = 1.0f / dp.temp;
+                        }
+                    }
+                    batch.set_embd_state(idx, { row, 1, (size_t) n_embd_dec });
+                }
+            }
+        }
+
+        if (batch.size() == 0) {
+            return;
+        }
+
+        llama_set_dspark_forced(ctx_dft, m);
+        const int ret = llama_process(ctx_dft, LLAMA_PROCESS_TYPE_DECODE, batch.get());
+        llama_set_dspark_forced(ctx_dft, 0);
+        if (ret != 0) {
+            LOG_WRN("%s: the chained pass: llama_process returned %d\n", __func__, ret);
+            return;
+        }
+
+        for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
+            if (beg[seq_id] < 0) {
+                continue;
+            }
+            auto & dp = dparams[seq_id];
+            const size_t n0 = dp.result->size();
+            read_block(seq_id, dp, beg[seq_id], 1 + m, n_rows, rs[seq_id]);
+            n_ext_steps++;
+            n_ext_tokens += (int64_t) (dp.result->size() - n0);
+        }
+    }
+
+public:
+    ~common_speculative_impl_draft_dspark() override {
+        if (params.extend > 0) {
+            LOG_INF("%s: --spec-draft-extend %d: %" PRId64 " drafts extended, %" PRId64 " tokens added\n", __func__,
+                    params.extend, n_ext_steps, n_ext_tokens);
+        }
+        if (gate_on) {
+            LOG_INF("%s: --spec-draft-gate: %" PRId64 " of %" PRId64 " steps skipped the drafter\n", __func__, n_gate_skips, n_gate_steps);
         }
     }
 };
@@ -3466,6 +3811,10 @@ int32_t common_speculative_n_max(const common_params_speculative * spec) {
             case COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2:
             case COMMON_SPECULATIVE_TYPE_DRAFT_LILICORR:
                 n_max = std::max(n_max, std::max(0, spec->draft.n_max));
+                if (type == COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK) {
+                    // a chained pass adds up to --spec-draft-extend tokens (clamped to the block by the drafter)
+                    n_max = std::max(n_max, std::max(0, spec->draft.n_max) + std::max(0, spec->draft.extend));
+                }
                 break;
             case COMMON_SPECULATIVE_TYPE_NGRAM_SIMPLE:
                 n_max = std::max(n_max, (int32_t) spec->ngram_simple.size_m);
@@ -3644,7 +3993,8 @@ common_params common_base_params_to_speculative(const common_params & params) {
         });
     if (has_block_draft) {
         // per-seq output positions: DFlash decodes anchor + n_max masks (n_max + 1); DSpark n_max -> +1 covers both
-        const int32_t per_seq = std::max(1, params_spec.n_max + 1);
+        // a DSpark chained pass (--spec-draft-extend) decodes the block past n_max
+        const int32_t per_seq = std::max(1, params_spec.n_max + std::max(0, params_spec.extend) + 1);
         result.n_outputs_max = params.n_parallel * per_seq;
         if (params_spec.backend_sampling) {
             result.n_outputs_max_per_seq = per_seq;

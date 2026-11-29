@@ -3,6 +3,28 @@
 What changed in the fork's `polaris` branch at each landing and each upstream merge, with the measurements that
 accepted it, newest first. [FORK.md](FORK.md) describes the fork as it is; this file is its history.
 
+## 2026-11-29: sampled drafts and their exit for Inkling 2 Mini's drafter
+
+`polaris` [landing sha] → the merge of `spec-prob-exit` ([tip sha], a branch of `polaris` 6bde198c5).
+- **Sampled drafts by default.** At a temperature above 0, DSpark samples its drafts and the target verifies them by
+  rejection sampling, the default with `-bs` and a stop for sampled drafts (`--spec-draft-exit-model-sampled` or
+  `--spec-draft-p-min` above 0), else greedy; `--spec-draft-sampling` decides when given, and the server's log names
+  the mode. On the 1920X + R9700, the deployed preset at temperature 1.0 (the everyday requests, medians of ten passes):
+  review 73.8 → 79.7 tok/s (+8.0%), notes 80.9 → 82.9 (+2.6%); the 14600KF + RTX 4070 Ti +8.3% / −1.3% with the 0.8
+  stop; without a stop −5.2% / −2.2% (every draft runs to n-max), hence the rule.
+- **The exit for sampled drafts.** The learned exit now also runs on sampled drafts (the draw rows carry the
+  candidates' logits), with its own model (`--spec-draft-exit-model-sampled FILE`, `--spec-draft-exit-threshold-sampled
+  P`): `inkling2-exit-sampled-v1`, trained on 72,088 steps of sampled drafts with soft labels min(1, p / q). Without
+  that model sampled drafts keep the p-min stop (the greedy exit lost to it there: −0.3% / −1.2% / −2.6%). With it,
+  against the 0.8 stop on the R9700: the 35 prompts +0.7%, the everyday requests +1.2% / +3.4%. The C++ evaluator
+  matches LightGBM to 5e-10 on 7,603 live decisions.
+- **Off by default, measured and not kept:** `--spec-draft-extend K` (a second pass of a confident draft's block: −0.1
+  to −3.8% at 4 + 2 and 3 + 3) and `--spec-draft-gate PREFIX` (skip the drafter when the target's state says the first
+  token will fail: −4.7% / −3.9% on the 35 prompts at temperature 0, a drafted-nothing step still costs 17.6 ms). The chained pass needed the drafter's per-sequence outputs, the draft memory and
+  the target's recurrent snapshots (`n_rs_seq`) to count the extension.
+- **Checks:** at temperature 0 the branch's answers equal polaris's (the everyday requests' hashes, R9700 and RTX 4070
+  Ti); [moe-check --quick on the Ti: to run].
+
 ## 2026-11-29: the prefetch counts a released batch's picks; the guide's night results
 
 `polaris` 797a837ce → the merges of `pf-picks` (f3ceff579) and `docs-1129` (9923276a4), both branches of `polaris`

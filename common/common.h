@@ -355,12 +355,20 @@ struct common_params_speculative_draft {
     int32_t     dict_fam_slots = 8192; // MoD: slots for the families, in blocks of 256 (least recently used out)
     std::string exit_model;          // DSpark: a learned exit (LightGBM text model, lgbm-tiny.h) in place of the top-1 stop
     float       exit_th = 0.5f;      // DSpark: stop a draft before a position whose exit-model probability is below this
+    std::string exit_model_sampled;  // DSpark: the exit for sampled drafts (--spec-draft-sampling probabilistic), else exit_model
+    float       exit_th_sampled = 0.5f; // DSpark: its threshold
     std::string cap_model;           // DSpark: a learned cap (LightGBM text model) of each step's draft length, up to n_max
     int32_t     cap_delta = 2;       // DSpark: the cap = the cap model's prediction (rounded) + this
+    int32_t     extend = 0;          // DSpark + exit model: up to this many more tokens from a chained pass after a draft kept whole
+    std::string gate;                // DSpark: an entry gate (PREFIX.bin + PREFIX.txt): skip the drafter when P(first token accepted) is low
+    float       gate_th = 0.5f;      // DSpark: skip a step's draft when the gate's probability is below this
+    int32_t     gate_max_skips = 2;  // DSpark: at most this many skipped steps in a row
+    float       extend_gate = 0.85f; // DSpark: extend only when the exit's P(every drafted token accepted) is at least this
 
     bool backend_sampling = true; // offload draft sampling to the backend (default: on)
 
     bool probabilistic = false; // sample the draft and verify by rejection, instead of argmax and match
+    bool probabilistic_set = false; // --spec-draft-sampling was given (else DSpark decides, see common_params_parse)
 
     common_params_model mparams;
 
@@ -434,7 +442,9 @@ struct common_params_speculative {
                    t == COMMON_SPECULATIVE_TYPE_DRAFT_LILICORR;
         });
 
-        return needs_rs_seq ? draft.n_max : 0u;
+        // a DSpark chained pass (--spec-draft-extend) verifies up to n_max + extend drafts
+        const bool dspark = std::find(types.begin(), types.end(), COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK) != types.end();
+        return needs_rs_seq ? (uint32_t) (draft.n_max + (dspark ? std::max(0, draft.extend) : 0)) : 0u;
     }
 };
 

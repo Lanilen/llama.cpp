@@ -2079,6 +2079,10 @@ void llama_context::set_inject_skip_swa(bool value) {
     cparams.inject_skip_swa = value;
 }
 
+void llama_context::set_dspark_forced(int32_t n) {
+    cparams.dspark_n_forced = std::max(0, n);
+}
+
 void llama_context::set_prompt_end(llama_pos end) {
     if (moe_cache) {
         moe_cache->set_prompt_end(end);
@@ -5622,8 +5626,22 @@ void llama_set_nextn_layer_offset(llama_context * ctx, int32_t offset) {
     ctx->set_nextn_layer_offset(offset);
 }
 
+int32_t llama_get_layer_inp_dev_row(llama_context * ctx, int32_t row, float * dst, int32_t n) {
+    const ggml_tensor * t = ctx->get_layer_inp_dev();
+    if (t == nullptr || row < 0 || row >= t->ne[1] || n <= 0) {
+        return -1;
+    }
+    const int32_t m = (int32_t) std::min<int64_t>(n, t->ne[0]);
+    ggml_backend_tensor_get(t, dst, (size_t) row * t->nb[1], (size_t) m * sizeof(float));
+    return m;
+}
+
 void llama_set_inject_skip_swa(llama_context * ctx, bool value) {
     ctx->set_inject_skip_swa(value);
+}
+
+void llama_set_dspark_forced(llama_context * ctx, int32_t n) {
+    ctx->set_dspark_forced(n);
 }
 
 void llama_set_prompt_end(llama_context * ctx, llama_pos end) {

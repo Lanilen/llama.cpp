@@ -902,6 +902,18 @@ static bool common_params_parse_ex(int argc, char ** argv, common_params_context
     postprocess_cpu_params(params.speculative.draft.cpuparams,       &params.cpuparams);
     postprocess_cpu_params(params.speculative.draft.cpuparams_batch, &params.cpuparams_batch);
 
+    // DSpark samples its drafts by default when the target samples on the backend (-bs: the rejection reads its
+    // probabilities in place) and something stops a sampled draft (an exit trained on them, or p-min): without a stop
+    // each one runs to n-max (-2..-5% on the RTX 4070 Ti). --spec-draft-sampling decides when given.
+    if (!params.speculative.draft.probabilistic_set) {
+        auto & d = params.speculative.draft;
+        const auto & ts = params.speculative.types;
+        const bool dspark = std::find(ts.begin(), ts.end(), COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK) != ts.end();
+        if (dspark && params.sampling.backend_sampling && (!d.exit_model_sampled.empty() || d.p_min > 0.0f)) {
+            d.probabilistic = true;
+        }
+    }
+
     // default the mmproj device to the global device selection if not set explicitly with -mmdev
     if (params.mmproj_use_gpu && params.mmproj_device == nullptr && !params.devices.empty()) {
         params.mmproj_device = params.devices.front();
@@ -4485,6 +4497,60 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_SPEC_DRAFT_EXIT_THRESHOLD"));
     add_opt(common_arg(
+        {"--spec-draft-exit-model-sampled"}, "FNAME",
+        "DSpark with --spec-draft-exit-model: the exit model for sampled drafts (--spec-draft-sampling probabilistic at a "
+        "temperature above 0), trained on rejection sampling's acceptance; greedy drafts keep --spec-draft-exit-model",
+        [](common_params & params, const std::string & value) {
+            params.speculative.draft.exit_model_sampled = value;
+        }
+    ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_SPEC_DRAFT_EXIT_MODEL_SAMPLED"));
+    add_opt(common_arg(
+        {"--spec-draft-exit-threshold-sampled"}, "P",
+        string_format("with --spec-draft-exit-model-sampled: its threshold (default: %.2f)", (double) params.speculative.draft.exit_th_sampled),
+        [](common_params & params, const std::string & value) {
+            params.speculative.draft.exit_th_sampled = std::stof(value);
+        }
+    ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_SPEC_DRAFT_EXIT_THRESHOLD_SAMPLED"));
+    add_opt(common_arg(
+        {"--spec-draft-gate"}, "PREFIX",
+        "DSpark: an entry gate, PREFIX.bin (the target's taps' and the anchor's projections) + PREFIX.txt (a LightGBM model): "
+        "a step whose P(first drafted token accepted) is below --spec-draft-gate-threshold skips the drafter",
+        [](common_params & params, const std::string & value) {
+            params.speculative.draft.gate = value;
+        }
+    ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_SPEC_DRAFT_GATE"));
+    add_opt(common_arg(
+        {"--spec-draft-gate-threshold"}, "P",
+        string_format("with --spec-draft-gate: skip the drafter below P (default: %.2f)", (double) params.speculative.draft.gate_th),
+        [](common_params & params, const std::string & value) {
+            params.speculative.draft.gate_th = std::stof(value);
+        }
+    ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_SPEC_DRAFT_GATE_THRESHOLD"));
+    add_opt(common_arg(
+        {"--spec-draft-gate-max-skips"}, "N",
+        string_format("with --spec-draft-gate: at most N skipped steps in a row (default: %d)", params.speculative.draft.gate_max_skips),
+        [](common_params & params, int value) {
+            params.speculative.draft.gate_max_skips = std::max(0, value);
+        }
+    ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_SPEC_DRAFT_GATE_MAX_SKIPS"));
+    add_opt(common_arg(
+        {"--spec-draft-extend"}, "N",
+        string_format("DSpark with --spec-draft-exit-model: a draft of --spec-draft-n-max tokens that the exit keeps whole, "
+                      "with --spec-draft-extend-gate, gets up to N more from a second drafter pass of its block, each "
+                      "decided by the exit (default: %d, off)", params.speculative.draft.extend),
+        [](common_params & params, int value) {
+            params.speculative.draft.extend = std::max(0, value);
+        }
+    ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_SPEC_DRAFT_EXTEND"));
+    add_opt(common_arg(
+        {"--spec-draft-extend-gate"}, "P",
+        string_format("with --spec-draft-extend: extend only a draft whose exit probabilities multiply to at least P, the "
+                      "exit's chance that every drafted token is accepted (default: %.2f)", (double) params.speculative.draft.extend_gate),
+        [](common_params & params, const std::string & value) {
+            params.speculative.draft.extend_gate = std::stof(value);
+        }
+    ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_SPEC_DRAFT_EXTEND_GATE"));
+    add_opt(common_arg(
         {"--spec-draft-dict-families"}, "FNAME",
         "MoD: the family of each token (line i holds token i's family id, -1 for none, e.g. clusters of the output head's "
         "rows): an answer token outside the dictionary brings its family's tokens into a block of the family slots, the "
@@ -4518,10 +4584,11 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
     ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_SPEC_DRAFT_BACKEND_SAMPLING"));
     add_opt(common_arg(
         {"--spec-draft-sampling"}, "{greedy,probabilistic}",
-        string_format("how the draft is sampled: greedy takes its argmax, probabilistic samples it and has "
-                      "the target verify by rejection sampling (default: %s)",
-                      params.speculative.draft.probabilistic ? "probabilistic" : "greedy"),
+        "how the draft is sampled: greedy takes its argmax, probabilistic samples it and has the target verify by "
+        "rejection sampling (default: probabilistic for DSpark with -bs and a stop for sampled drafts, "
+        "--spec-draft-exit-model-sampled or --spec-draft-p-min > 0; else greedy)",
         [](common_params & params, const std::string & value) {
+            params.speculative.draft.probabilistic_set = true;
             if (value == "greedy") {
                 params.speculative.draft.probabilistic = false;
             } else if (value == "probabilistic") {

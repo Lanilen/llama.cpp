@@ -979,6 +979,10 @@ struct llm_graph_params {
             return false;
         }
 
+        if (cparams.dspark_n_forced != other.cparams.dspark_n_forced) {
+            return false;
+        }
+
         return
             cparams.embeddings              == other.cparams.embeddings              &&
             cparams.embeddings_nextn        == other.cparams.embeddings_nextn        &&
