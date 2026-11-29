@@ -5,7 +5,7 @@ accepted it, newest first. [FORK.md](FORK.md) describes the fork as it is; this 
 
 ## 2026-11-29: sampled drafts and their exit for Inkling 2 Mini's drafter
 
-`polaris` [landing sha] → the merge of `spec-prob-exit` ([tip sha], a branch of `polaris` 6bde198c5).
+`polaris` 6bde198c5 → the merge of `spec-prob-exit` (c3369e53c, a branch of `polaris` 6bde198c5).
 - **Sampled drafts by default.** At a temperature above 0, DSpark samples its drafts and the target verifies them by
   rejection sampling, the default with `-bs` and a stop for sampled drafts (`--spec-draft-exit-model-sampled` or
   `--spec-draft-p-min` above 0), else greedy; `--spec-draft-sampling` decides when given, and the server's log names
@@ -23,7 +23,11 @@ accepted it, newest first. [FORK.md](FORK.md) describes the fork as it is; this 
   token will fail: −4.7% / −3.9% on the 35 prompts at temperature 0, a drafted-nothing step still costs 17.6 ms). The chained pass needed the drafter's per-sequence outputs, the draft memory and
   the target's recurrent snapshots (`n_rs_seq`) to count the extension.
 - **Checks:** at temperature 0 the branch's answers equal polaris's (the everyday requests' hashes, R9700 and RTX 4070
-  Ti); [moe-check --quick on the Ti: to run].
+  Ti); `moe-check.sh --quick` on the RTX 4070 Ti: 14/14.
+- **IQ1 on Zen 1, a second CPU:** the 2026-11-29 fix below measured on the Threadripper 1920X too (Zen 1, `-march=native`
+  defines `__znver1__`): a 4096 × 14336 mat-mul at one token, IQ1_S 9.74 → 0.64 ms and IQ1_M 13.9 → 0.90 ms (15x),
+  IQ2_XXS 0.52 ms either way; the same on upstream master with only the two `#if` lines changed, proposed upstream as
+  such (branch `up-pr/zen-pdep`).
 
 ## 2026-11-29: the prefetch counts a released batch's picks; the guide's night results
 

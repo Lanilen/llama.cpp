@@ -298,7 +298,8 @@ GB/s for the same kernels on weights already in the CPU's caches.
   takes the plain lookups: on the 2600X, 8 experts of 2304 × 2304 at one token take 0.81 ms (IQ1_S) and 1.15 ms
   (IQ1_M) against 11.5 and 16.4 ms, beside 0.67 ms for IQ2_XXS. Inkling 2 Mini GSQ-RCO Q2_K_XL (17 of its 48 gate/up
   tensors are IQ1) with its experts on that CPU generates 7.7 tokens/s against 3.9, and 9.9 with a 900 MiB hot spare on
-  the 2600X + RX 460 2 GB.
+  the 2600X + RX 460 2 GB. On the 1920X (Zen 1) a 4096 × 14336 mat-mul at one token takes 0.64 ms (IQ1_S) and 0.90 ms
+  (IQ1_M) against 9.74 and 13.9 ms. Upstream needs only the two `#if` lines; that change is proposed there.
 - **`GGML_CPU_OP_STATS=1`:** prints each CPU op's wall time, its threads' work, and the experts' GB/s by weight type,
   per batch size, at exit.
 
