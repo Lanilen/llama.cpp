@@ -257,8 +257,17 @@ target verifies every drafted token over its whole vocabulary.
   drafted token will be accepted, from the drafter's candidates, the token's kind and how the request has gone, stops a
   draft before the first token it predicts rejected, in place of `--spec-draft-p-min`. The first token is kept.
   `common/lgbm-tiny.h` evaluates the model's text file.
+- **Sampled drafts** (`--spec-draft-sampling {greedy,probabilistic}`): at a temperature above 0 the drafter samples
+  its tokens and the target verifies them by rejection sampling. The default for DSpark with `-bs` and a stop for
+  sampled drafts (an exit trained on them, `--spec-draft-exit-model-sampled FILE` with
+  `--spec-draft-exit-threshold-sampled P`, or `--spec-draft-p-min` above 0), else greedy; without a stop every sampled
+  draft runs to `--spec-draft-n-max`. On the 1920X + R9700 at temperature 1.0 the everyday requests run 8.0% / 2.6%
+  faster than with greedy drafts, and the sampled exit adds 1.2% / 3.4% over the 0.8 stop. A named exit model takes
+  precedence over `--spec-draft-p-min` (the server warns when `p-min` is given and unused).
 - **A learned cap** (`--spec-draft-cap-model`, `--spec-draft-cap-delta`) sets each step's length from the request's
-  history; it lost live and is off by default.
+  history; it lost live and is off by default. So did extending a confident draft by a second pass of its block
+  (`--spec-draft-extend`, `--spec-draft-extend-gate`) and an entry gate that skips the drafter
+  (`--spec-draft-gate`, `--spec-draft-gate-threshold`, `--spec-draft-gate-max-skips`).
 
 With `-bs` (the target's sampling on the GPU), on the everyday requests at temperature 0 (no drafter / the shipped
 drafter / with both): review 64.1 / 69.1 / **92.9** and notes 64.3 / 82.7 / **96.6** tok/s on the 1920X + R9700, 35.1 /

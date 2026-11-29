@@ -495,10 +495,28 @@ verifies every drafted token over its whole vocabulary, so the answers are the m
   same prompts, with the same answers at temperature 0. Since the landing of 2026-11-28 a request's sampler chain of
   the same kinds as the last one keeps the scheduler, so prompts no longer pay for it: on the R9700 the everyday
   requests' prompts read at 2,014 and 1,984 tok/s with `-bs`, within 1.0–1.4% of no `-bs` (1,916 and 1,887 before).
-- **Probabilistic verification at temperature > 0** (`--spec-draft-sampling probabilistic`): with `-bs` the target's
-  filtered probabilities come from the GPU, and the rejection reads them in place, so at the model's temperature of
-  1.0 the 35 prompts run 3.5% faster than greedy verification (77.9 against 75.3 tok/s on the R9700). At temperature 0
-  both give the same answers.
+- **Sampled drafts at temperature > 0** (`--spec-draft-sampling probabilistic`, the default for DSpark with `-bs` and
+  a stop for sampled drafts): the drafter samples its tokens and the target accepts or rejects them by rejection
+  sampling, which keeps the model's own distribution and accepts more drafts than matching an argmax. With `-bs` the
+  target's filtered probabilities come from the GPU and the rejection reads them in place. At the model's temperature
+  of 1.0 (top-p 1, top-k 0) with the 0.8 stop, the everyday requests (medians of ten passes) run 8.0% / 2.6% faster
+  than greedy drafts on the R9700 (review / notes; 56.9 → 64.9% of the drafts accepted on the review) and 8.3% / −1.3%
+  on the RTX 4070 Ti; the 35 prompts 3.5% faster on the R9700. A sampled draft needs a stop: without one each runs to
+  `--spec-draft-n-max` (−5.2% / −2.2% on the RTX 4070 Ti), so the default stays greedy unless the drafter has
+  `--spec-draft-exit-model-sampled` or `--spec-draft-p-min` above 0; `--spec-draft-sampling greedy` turns it off. At
+  temperature 0 both give the same answers. The server's log names the mode at start (`drafts at a temperature above
+  0: ...`).
+- **The exit for sampled drafts** (`--spec-draft-exit-model-sampled inkling2-exit-sampled-v1.txt`, threshold
+  `--spec-draft-exit-threshold-sampled`, 0.5): the greedy exit lost to the 0.8 stop on sampled drafts (−0.3% on the 35
+  prompts, −1.2% / −2.6% on the everyday requests), so sampled drafts take the stop unless they have their own model.
+  This one is the same kind (LightGBM, 300 trees, the same 33 inputs), trained on 72,088 steps of sampled drafts up to
+  7 long with no stop (the 746 requests of the oracle collection, both R9700s), each position labelled with the
+  chance rejection sampling accepts it, min(1, p / q), known at every position since the target computes them all
+  (held-out soft log loss 0.544 against the greedy exit's 0.582). Against the 0.8 stop on the R9700 at temperature
+  1.0: the 35 prompts +0.7%, the everyday requests +1.2% / +3.4% (review / notes); the C++ evaluator matches LightGBM
+  to 5e-10 on 7,603 live decisions. A named exit model takes precedence over `--spec-draft-p-min`: the exit decides
+  greedy drafts and the sampled exit sampled ones, so `p-min` stops only sampled drafts without a model of their own,
+  and the server warns when it is given and unused.
 
 Checks: `LLAMA_MOD_CHECK=1` reads the dictionary's slots back after each change and compares them with the host's map;
 `LLAMA_MOD_FULL_LOGITS=1` scatters the drafter's logits to the whole vocabulary as before the slot sampler;
@@ -561,9 +579,25 @@ Ti setup from 4,541 dispatches to 2,652):
 - **Longer drafts with the exit:** at `--spec-draft-n-max` 5 / 6 / 7 the 35 prompts run 0.8 / 2.0 / 4.6% slower than
   at 4 on the R9700. A verified token costs ~4.7 ms there at every batch size from 2 to 8 tokens, and the drafter
   computes all its positions however early the exit stops it. A learned cap (each step's length from the request's
-  history) lost 1.1% at temperature 0. Extending a confident draft by a second drafter pass from its fourth token
-  comes to under 1% in a replay of logged drafts unless the extra tokens are accepted far more often than the block's
-  own guesses are.
+  history) lost 1.1% at temperature 0.
+- **Extending a confident draft** (`--spec-draft-extend K`, `--spec-draft-extend-gate 0.85`, off by default): a draft
+  the exit keeps whole, with P(all accepted) at least the gate, gets up to K more tokens from a second pass of its
+  block with the drafted tokens in its rows. Inkling's drafter gives the block's rows after the anchor learned mask
+  embeddings whatever their token, so the new rows are what a longer block drafts, paid for only on the steps that
+  pass the gate. On the R9700 with sampled drafts and their exit (n-max 4 / 4 + 2 / 3 + 3): the 35 prompts at
+  temperature 1.0 79.15 / 78.95 / 78.64 tok/s, at 0 86.65 / 86.02 / 86.45, the everyday requests at 1.0 within −0.1 to
+  −3.8%. Up to 475 drafts a run were extended; their steps cost 0.4–1.3 ms more for about 0.1 more tokens.
+- **Three drafts instead of four:** +1.4% / +1.6% on the 35 prompts (temperature 0 / 1.0), −0.7% / −2.1% on the
+  everyday requests: on long, predictable prose the fourth token is accepted often enough to pay for its verify.
+- **An entry gate** (`--spec-draft-gate PREFIX`, off by default): skip the drafter on steps whose first drafted token
+  would fail, which a third to almost half of the steps do (a perfect gate: +8.5–13.7% in a replay of logged drafts).
+  Before the drafter runs, the request's history and the target's confidence separate them at an AUC of 0.66, the
+  target's taps of the token before the anchor plus the anchor's embedding at 0.75 (one tap of the four carries
+  almost all of it: tap 2 + the anchor 0.748; a small network on the raw inputs does no better); the drafter, which
+  attends over the whole context, reaches 0.85. Live on the R9700 at temperature 0, with that gate at 0.5 / 0.4: the 35
+  prompts −4.7% / −3.9%, the everyday requests −18.7% / −9.0% (review) and −4.6% / −3.1% (notes). It skipped the
+  steps the replay said (20%), but a step that drafts nothing still costs 17.6 ms with the drafter loaded (plain
+  decoding: ~15.6), and evaluating the gate added 1.15 ms to every drafted step; free, it would have gained ~0.3%.
 - **The target's confidence as an input to the exit:** in the same replay the exit gains nothing from it, and the
   cap model 0.4–1.0 points, before the replay's own optimism past the fourth position.
 - **A learned exit at the first token** (the same kind of model on the first position's candidates and the request's
