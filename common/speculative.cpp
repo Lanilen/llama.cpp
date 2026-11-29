@@ -1824,24 +1824,6 @@ struct common_speculative_impl_draft_dspark final : public common_speculative_im
                     this->params.exit_model.c_str(), exit_model.trees.size(), (double) this->params.exit_th);
         }
 
-        if (!this->params.gate.empty()) {
-            std::string err;
-            if (!gate_load(this->params.gate, err)) {
-                throw std::runtime_error("--spec-draft-gate: " + err);
-            }
-            if (!use_dev_features || gate.n_in != (int32_t) n_embd_enc) {
-                LOG_WRN("%s: --spec-draft-gate needs the target's features in its device buffer (%d inputs, %d here): off\n",
-                        __func__, gate.n_in, (int) n_embd_enc);
-            } else {
-                gate_on = true;
-                gate_last.assign(n_seq, gate_rows());
-                gate_streak.assign(n_seq, 0);
-                LOG_INF("%s: - entry gate %s: %d + %d components, %zu trees; a step below %.2f skips the drafter (at most %d in a row)\n",
-                        __func__, this->params.gate.c_str(), gate.n_pc, gate.n_apc, gate.model.trees.size(),
-                        (double) this->params.gate_th, this->params.gate_max_skips);
-            }
-        }
-
         if (!this->params.cap_model.empty()) {
             std::string err;
             if (!cap_model.load(this->params.cap_model, err) || cap_model.n_features != 19 || cap_model.sigmoid) {
@@ -1868,6 +1850,25 @@ struct common_speculative_impl_draft_dspark final : public common_speculative_im
             /* .dev_features     = */ true,
             /* .nextn_masked     = */ !has_markov_context,
         });
+
+        // after init(): it decides use_dev_features
+        if (!this->params.gate.empty()) {
+            std::string err;
+            if (!gate_load(this->params.gate, err)) {
+                throw std::runtime_error("--spec-draft-gate: " + err);
+            }
+            if (!use_dev_features || gate.n_in != (int32_t) n_embd_enc) {
+                LOG_WRN("%s: --spec-draft-gate needs the target's features in its device buffer (%d inputs, %d here): off\n",
+                        __func__, gate.n_in, (int) n_embd_enc);
+            } else {
+                gate_on = true;
+                gate_last.assign(n_seq, gate_rows());
+                gate_streak.assign(n_seq, 0);
+                LOG_INF("%s: - entry gate %s: %d + %d components, %zu trees; a step below %.2f skips the drafter (at most %d in a row)\n",
+                        __func__, this->params.gate.c_str(), gate.n_pc, gate.n_apc, gate.model.trees.size(),
+                        (double) this->params.gate_th, this->params.gate_max_skips);
+            }
+        }
 
         LOG_INF("%s: - drafts at a temperature above 0: %s%s\n", __func__,
                 this->params.probabilistic ? "sampled, verified by rejection sampling" : "greedy (the argmax), verified by match",
