@@ -25,6 +25,7 @@ What the fork adds for it:
 
 ## Contents
 
+- [Quick start](#quick-start)
 - [The files](#the-files)
 - [A 6–12 GB NVIDIA GPU: 14600KF + RTX 4070 Ti](#a-612-gb-nvidia-gpu-14600kf--rtx-4070-ti)
 - [One RX 480: 1920X + RX 480](#one-rx-480-1920x--rx-480)
@@ -35,6 +36,69 @@ What the fork adds for it:
 - [What a token waits on](#what-a-token-waits-on)
 - [Tried and not kept](#tried-and-not-kept)
 - [Still to measure](#still-to-measure)
+
+## Quick start
+
+The commands Local Coder's presets run on these machines (2026-11-29), on `polaris` from `c96e591b1` with the
+[Draft Kit](https://huggingface.co/Lanilen/Inkling-2-Mini-Draft-Kit)'s files v2 and the
+[expert predictor](https://huggingface.co/Lanilen/Inkling-2-Mini-Expert-Predictor). They pass Inkling's own sampling
+(`--temp 1.0 --top-p 1.0 --top-k 0`): a request at a temperature above 0 gets sampled drafts with their own exit, one at
+temperature 0 greedy drafts with the first exit. They also pass `--reasoning off --reasoning-effort none`, which makes
+Inkling think the least it can (a few lines before a simple answer): for more thinking, give `--reasoning-effort low`,
+`medium` or `high`, or leave both out. The drafting works per token either way; longer reasoning makes longer answers.
+
+**Whole on one GPU (1920X + R9700, 32 GB):**
+
+```bash
+GLIBC_TUNABLES=glibc.malloc.hugetlb=1 LLAMA_GRAPH_CACHE=8 \
+GGML_VK_ALLOW_GRAPHICS_QUEUE=1 RADV_PERFTEST=transfer_queue GGML_VK_SPIN_WAIT=2000 GGML_VK_FLOPS_PER_SUBMIT=100000000 \
+GGML_VK_SUBALLOCATION_BLOCK_SIZE=4294967296 \
+llama-server -m Inkling-2-Mini-UD-Q4_K_XL.gguf -dev Vulkan2 -ngl 99 -c 32768 -np 1 -b 2048 -ub 2048 \
+  -md dspark-Inkling-2-Mini-Q8_0.gguf -devd Vulkan2 -ngld 99 --spec-type draft-dspark --spec-draft-n-max 4 \
+  --spec-draft-dict inkling2-dict-24k.txt --spec-draft-dict-families inkling2-families-1024.txt \
+  --spec-draft-exit-model inkling2-exit-v1.txt --spec-draft-exit-model-sampled inkling2-exit-sampled-v1.txt -bs \
+  --temp 1.0 --top-p 1.0 --top-k 0 --reasoning off --reasoning-effort none
+```
+
+`Vulkan2` is the R9700 on that machine (`llama-server --list-devices`). The preset's environment there also holds the
+machine's settings for its other models (the hot spare cache's and the CPU experts' switches), which do nothing for a
+model with no cache and no experts on the CPU.
+
+**Experts in RAM (14600KF + RTX 4070 Ti 12 GB, 32 GB of RAM):**
+
+```bash
+GOMP_SPINCOUNT=30000000 GGML_CPU_MMID_FLAT=128 LLAMA_GRAPH_CACHE=8 GLIBC_TUNABLES=glibc.malloc.hugetlb=1 \
+LLAMA_OFFLOAD_FAST=1 LLAMA_LOOP_EXPS_COPY=1 LLAMA_LOOP_EXPS_COPY_MIN=513 LLAMA_OFFLOAD_PREFETCH=1 \
+llama-server -m Inkling-2-Mini-UD-Q4_K_XL.gguf --device Vulkan0 -ngl 99 -ot _exps=CPU -t 6 -c 16384 -np 1 \
+  -b 2048 -ub 2048 --load-mode none \
+  --moe-cache-mode hot-spare --moe-cache-resize --moe-cache-mib 8000 --moe-cache-batch 512 \
+  --moe-cache-predictor inkling2-pred-v5.moepred --moe-cache-predictor-start inkling2-start-v5.moepred \
+  --moe-cache-predictor-device Vulkan0 --moe-cache-refill 0 --moe-cache-predictor-answer-gain 8 \
+  -md dspark-Inkling-2-Mini-Q8_0.gguf --spec-type draft-dspark --spec-draft-n-max 4 -ngld 99 \
+  --spec-draft-dict inkling2-dict-24k.txt --spec-draft-dict-families inkling2-families-1024.txt \
+  --spec-draft-exit-model inkling2-exit-v1.txt --spec-draft-exit-model-sampled inkling2-exit-sampled-v1.txt -bs \
+  --temp 1.0 --top-p 1.0 --top-k 0 --reasoning off --reasoning-effort none
+```
+
+`--load-mode none` pins the experts in RAM (about 15 GB more, prompts +15–27%); without the RAM for it, leave it out.
+The 8000 MiB cache leaves room for a minimal desktop on the card; with a full desktop session, lower it. The sections
+below explain each setting ([the cache, the predictor](#a-612-gb-nvidia-gpu-14600kf--rtx-4070-ti),
+[released prompts](#released-prompts-and-the-drafter-on-the-rtx-4070-ti)); the
+[RX 480's setup](#released-prompts-and-the-drafter-on-the-rx-480) has not been measured with the sampled exit yet.
+
+The two everyday requests through these commands (answers in tokens a second, review / notes; at temperature 1.0 the
+medians of ten passes):
+
+| | no drafter | the shipped drafter | with the Draft Kit |
+| --- | --- | --- | --- |
+| R9700, temperature 0 | 65.4 / 65.5 | 76.1 / 80.4 | **96.4 / 96.7** |
+| R9700, temperature 1.0 | 60.4 / 60.5 | 54.3 / 59.5 | **80.9 / 83.4** |
+| RTX 4070 Ti, temperature 0 | 36.5 / 36.0 | 43.1 / 47.9 | **55.3 / 59.0** |
+| RTX 4070 Ti, temperature 1.0 | 35.7 / 35.4 | 36.6 / 40.2 | **49.4 / 52.3** |
+
+The presets' reasoning options change the prompts and the answers: the RTX 4070 Ti's numbers further down, from a
+direct command with reasoning on, are not comparable with these (its answers there draft better; its steps cost 7–13%
+more).
 
 ## The files
 
