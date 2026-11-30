@@ -318,10 +318,12 @@ the RX 480s and 16384 on the R9700): prompts 2.6× as fast on the 1920X + RX480x
 
 - **A batch that releases the cache** waits for the cache's uploads, frees its GPU memory (keeping the scores and the
   resident set), waits until the driver reports that memory free, and reserves the compute buffers for `-ub` tokens.
-  The wait ends when 90% of the cache shows as free, or once the free memory has held for 20 ms
-  (`LLAMA_MOE_FREE_SETTLE_MS`), at 2 s at most. The second rule is for drivers that never show that much: on a 2 GB
-  RX 460 (RADV) the free memory a released 640 MiB cache leaves settles at about 87%, so every released prompt
-  waited the full 2 s; with the rule each is about 2 s faster, and no more memory lands in system memory.
+  The wait ends when 90% of the cache shows as free, at 2 s at most. `LLAMA_MOE_FREE_SETTLE_MS=20` also ends it once
+  the free memory has held for 20 ms, for small cards whose driver never shows that much: on a 2 GB RX 460 (RADV) the
+  free memory a released 640 MiB cache leaves settles at about 87%, so every released prompt waited the full 2 s;
+  with the rule each is about 2 s faster, and no more memory lands in system memory. It is off by default: on the
+  R9700 with a 20900 MiB cache the free memory pauses before the cache is back, and with the rule a released
+  16384-token prompt of Flash-Next Q6 took 184 s against 64, or the card was lost.
 - **The next batch that keeps it** frees those buffers, allocates the cache again, uploads its experts in the
   background (the resident set if it came from `--moe-cache-hot`, otherwise the refresh fills the slots from the
   scores) and reserves compute buffers for the batches that keep the cache. Each switch back costs one upload of the
@@ -619,7 +621,7 @@ and the other options.
 | `LLAMA_MOE_CACHE_COPY_NT=0` | the copies to the staging memory use memcpy instead of non-temporal stores. The stores are the default: they skip reading the destination lines and leave the caches to the CPU's experts (on the 1920X with 4 threads, 29.5 GB/s instead of 20) |
 | `LLAMA_MOE_CACHE_REFILL_BG=1` | the full rebalances (the refill of `--moe-cache-refill`, and the first rebalance after a prompt without `--moe-cache-hot`) run in the background over the next ubatches, staging what fits without waiting, instead of stalling the generation until all their uploads are done |
 | `LLAMA_MOE_CACHE_STAGING_MIB=N` | the staging memory of the uploads (default: two halves of 8 tokens of the budget, at least 64 MiB each, and 512 MiB each with `LLAMA_MOE_CACHE_REFILL_BG=1`) |
-| `LLAMA_MOE_FREE_SETTLE_MS=N` | the wait after a release also ends once the free memory has held for N ms (default 20; -1: only the 90% target or 2 s) |
+| `LLAMA_MOE_FREE_SETTLE_MS=N` | the wait after a release also ends once the free memory has held for N ms (default off; 20 on a 2 GB card, see the release above) |
 
 **The scheduler and Vulkan**
 

@@ -2184,15 +2184,17 @@ struct llama_moe_cache::impl {
     // the driver may make freed device memory available some time after the buffer is released (amdgpu releases
     // buffers that the GPU used in a deferred way): a buffer allocated before that may be placed in host memory
     //
-    // LLAMA_MOE_FREE_TRACE=1 logs each change of the free memory while it waits. LLAMA_MOE_FREE_SETTLE_MS=N (default 20,
-    // -1: off): the wait after a release (settle) also ends once the free memory has stayed the same for N ms (the driver has returned what it
-    // will: on a 2 GB RX 460 the budget shows ~87% of a released 640 MiB cache, never the 90% asked, so every release
-    // waited the full 2 s; with 20 ms each released prompt is ~2 s faster and nothing more lands in GTT, x_next 01a228da)
+    // LLAMA_MOE_FREE_TRACE=1 logs each change of the free memory while it waits. LLAMA_MOE_FREE_SETTLE_MS=N (default off):
+    // the wait after a release (settle) also ends once the free memory has stayed the same for N ms (the driver has
+    // returned what it will). On a 2 GB RX 460 the budget shows ~87% of a released 640 MiB cache, never the 90% asked, so
+    // every release waited the full 2 s; with 20 ms each released prompt is ~2 s faster and nothing more lands in GTT. On
+    // the R9700 with a 20900 MiB cache (Flash-Next Q6) the free memory pauses before the cache is back: with 20 ms a
+    // released 16k prompt took 184 s against 64, or the card was lost, so it is opt-in (u/claude/p_settle_q6)
     static void wait_for_free_memory(ggml_backend_t backend, size_t target, const char * what, bool settle = false) {
         ggml_backend_dev_t dev = ggml_backend_get_device(backend);
         const int64_t t_start_us = ggml_time_us();
         static const bool    trace     = getenv("LLAMA_MOE_FREE_TRACE") && atoi(getenv("LLAMA_MOE_FREE_TRACE")) != 0;
-        static const int64_t settle_us = getenv("LLAMA_MOE_FREE_SETTLE_MS") ? 1000*atoll(getenv("LLAMA_MOE_FREE_SETTLE_MS")) : 20000;
+        static const int64_t settle_us = getenv("LLAMA_MOE_FREE_SETTLE_MS") ? 1000*atoll(getenv("LLAMA_MOE_FREE_SETTLE_MS")) : -1;
         size_t  last = 0;
         int64_t t_last_change_us = t_start_us;
         for (int it = 0; ; ++it) {
