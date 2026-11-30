@@ -258,7 +258,9 @@ missed experts, so how that work starts, is cut and ends counts as much as the k
   rows for down's dot product and marks it ready, and a thread out of gate/up chunks takes down chunks of ready experts
   instead of waiting for the slowest thread. The result is the same as with the GLU fusion alone.
 - **`GGML_CPU_OP_STATS=1`** prints, per batch size at exit, each CPU op's wall time, its threads' work and the time
-  before they start, and MUL_MAT_ID's experts and GB/s by weight type.
+  before they start, and MUL_MAT_ID's experts and GB/s by weight type. Graphs without a MUL_MAT_ID (an output head
+  kept on the CPU) get a group of their own, and MUL_MAT counts its weights' bytes too.
+  `GGML_CPU_OP_STATS_SKIP=N` leaves out the first N graphs (their first touches of the weights).
 
 Both setups use all four settings, with chunks of 128 rows. Measured one at a time on the 1920X + R9700, in Flash-Next
 verify batches of 1 / 3 / 8 tokens: the gate/up fusion against the chunks alone, −2.8 / −3.5 / −5.9% on Q4 and −1.5 /
@@ -1065,7 +1067,8 @@ predictor the staging halves of the uploads are 512 MiB each, as with `LLAMA_MOE
 | `LLAMA_MOE_CACHE_VERIFY=1` | read every resident expert back at exit and before each release, once every upload is done, and compare it with the host weights; prints the count to stderr (slow) |
 | `LLAMA_OFFLOAD_FAST_CHECK=1` | with `LLAMA_OFFLOAD_FAST=1`: wait for the fast copies' uploads, read every part back and compare it with the host weights, report at exit (slow) |
 | `LLAMA_OFFLOAD_COPY_STATS=1` | at exit, the time the scheduler's expert copies took and the GiB they uploaded |
-| `GGML_CPU_OP_STATS=1` | at exit, per batch size, each CPU op's wall time, its threads' work, and MUL_MAT_ID's experts and GB/s by weight type |
+| `GGML_CPU_OP_STATS=1` | at exit, per batch size, each CPU op's wall time, its threads' work, and MUL_MAT_ID's experts and GB/s by weight type; graphs without a MUL_MAT_ID in a group of their own |
+| `GGML_CPU_OP_STATS_SKIP=N` | `GGML_CPU_OP_STATS` leaves out the first N graphs |
 | `GGML_CPU_MMID_PREFETCH=R` | the CPU's MUL_MAT_ID prefetches its weights R rows ahead; slower on the 1920X, kept to measure other CPUs |
 
 ### Tuning a machine
