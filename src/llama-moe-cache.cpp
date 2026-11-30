@@ -2183,14 +2183,39 @@ struct llama_moe_cache::impl {
 
     // the driver may make freed device memory available some time after the buffer is released (amdgpu releases
     // buffers that the GPU used in a deferred way): a buffer allocated before that may be placed in host memory
-    static void wait_for_free_memory(ggml_backend_t backend, size_t target, const char * what) {
+    //
+    // LLAMA_MOE_FREE_TRACE=1 logs each change of the free memory while it waits. LLAMA_MOE_FREE_SETTLE_MS=N (default 20,
+    // -1: off): the wait after a release (settle) also ends once the free memory has stayed the same for N ms (the driver has returned what it
+    // will: on a 2 GB RX 460 the budget shows ~87% of a released 640 MiB cache, never the 90% asked, so every release
+    // waited the full 2 s; with 20 ms each released prompt is ~2 s faster and nothing more lands in GTT, x_next 01a228da)
+    static void wait_for_free_memory(ggml_backend_t backend, size_t target, const char * what, bool settle = false) {
         ggml_backend_dev_t dev = ggml_backend_get_device(backend);
         const int64_t t_start_us = ggml_time_us();
-        for (;;) {
+        static const bool    trace     = getenv("LLAMA_MOE_FREE_TRACE") && atoi(getenv("LLAMA_MOE_FREE_TRACE")) != 0;
+        static const int64_t settle_us = getenv("LLAMA_MOE_FREE_SETTLE_MS") ? 1000*atoll(getenv("LLAMA_MOE_FREE_SETTLE_MS")) : 20000;
+        size_t  last = 0;
+        int64_t t_last_change_us = t_start_us;
+        for (int it = 0; ; ++it) {
             size_t free  = 0;
             size_t total = 0;
             ggml_backend_dev_memory(dev, &free, &total);
+            const int64_t t_now_us = ggml_time_us();
+            if (it == 0 || free != last) {
+                if (trace) {
+                    LLAMA_LOG_INFO("%s: %s: %.2f MiB free at %.1f ms (target %.2f MiB)\n", __func__, what,
+                        free/1024.0/1024.0, (t_now_us - t_start_us)/1000.0, target/1024.0/1024.0);
+                }
+                last = free;
+                t_last_change_us = t_now_us;
+            }
             if (free >= target || total == 0) {
+                return;
+            }
+            if (settle && settle_us >= 0 && t_now_us - t_last_change_us >= settle_us) {
+                if (trace) {
+                    LLAMA_LOG_INFO("%s: %s: settled at %.2f MiB after %.1f ms\n", __func__, what, free/1024.0/1024.0,
+                        (t_now_us - t_start_us)/1000.0);
+                }
                 return;
             }
             if (ggml_time_us() - t_start_us > 2000000) {
@@ -2244,6 +2269,10 @@ struct llama_moe_cache::impl {
             size_t free  = 0;
             size_t total = 0;
             ggml_backend_dev_memory(ggml_backend_get_device(d.backend), &free, &total);
+            if (getenv("LLAMA_MOE_FREE_TRACE")) {
+                LLAMA_LOG_INFO("%s: the cache's buffer %.2f MiB, %.2f MiB free before it is freed\n", __func__,
+                    d.buf_size/1024.0/1024.0, free/1024.0/1024.0);
+            }
             d.buf.reset();
             for (ggml_tensor * t = ggml_get_first_tensor(d.ctx.get()); t != nullptr; t = ggml_get_next_tensor(d.ctx.get(), t)) {
                 t->buffer = nullptr;
@@ -2252,7 +2281,7 @@ struct llama_moe_cache::impl {
             d.staging_used = 0;
             d.half         = 0;
             d.pending      = false;
-            wait_for_free_memory(d.backend, free + d.buf_size/10*9, "releasing the MoE cache");
+            wait_for_free_memory(d.backend, free + d.buf_size/10*9, "releasing the MoE cache", true);
         }
         released = true;
     }
