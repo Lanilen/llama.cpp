@@ -3520,16 +3520,25 @@ ggml_tensor * llm_graph_context::build_attn_mha(
             // the per-head mask while it is small: its fused build and the attention over it are faster than the indexed
             // bias read in the attention (Vulkan: answers at 250k cells 33 tok/s against 24, prompts 3% at the same
             // ubatch); the indexed bias when the mask would be large (long prompts: no per-head mask, larger ubatches).
-            // LLAMA_ATTN_BIAS_DENSE_MIB is the largest F32 per-head bias kept dense (default 1024, 0 = always indexed).
+            // The largest F32 per-head bias kept dense: LLAMA_ATTN_BIAS_DENSE_SMALL_MIB for batches of up to 16 tokens
+            // (answers and draft checks, default 1024), LLAMA_ATTN_BIAS_DENSE_MIB for larger ones (prompts, default 64).
+            // LLAMA_ATTN_BIAS_DENSE_MIB=0 is the indexed bias for every batch (the small cap defaults to 0 with it).
+            // A prompt batch's mask grows with the context and its compute buffer with it: 1024 tokens at 8k of context
+            // hold 768 MiB for Inkling's 24 heads, where the indexed bias is also faster on Vulkan.
             static const int64_t dense_max = [] {
                 const char * e = getenv("LLAMA_ATTN_BIAS_DENSE_MIB");
-                return (e ? std::max<int64_t>(0, atoll(e)) : 1024) << 20;
+                return (e ? std::max<int64_t>(0, atoll(e)) : 64) << 20;
+            }();
+            static const int64_t dense_max_small = [] {
+                const char * e = getenv("LLAMA_ATTN_BIAS_DENSE_SMALL_MIB");
+                return (e ? std::max<int64_t>(0, atoll(e)) : (dense_max == 0 ? 0 : 1024)) << 20;
             }();
             const int64_t dense_bytes = bias_indices->ne[0] * bias_indices->ne[1] * q->ne[2] * (int64_t) sizeof(float);
+            const int64_t dense_cap   = bias_indices->ne[1] <= 16 ? dense_max_small : dense_max;
             ggml_flash_attn_ext_add_indexed_bias(cur, bias_table, bias_indices);
             const auto dev = model.dev_layer(il);
             // (upstream #33053: without KQV offload the CPU runs the indexed bias itself)
-            if ((!kv_rows && dense_bytes <= dense_max) || !dev || (!cparams.offload_kqv && ggml_backend_dev_type(dev) != GGML_BACKEND_DEVICE_TYPE_CPU) ||
+            if ((!kv_rows && dense_bytes <= dense_cap) || !dev || (!cparams.offload_kqv && ggml_backend_dev_type(dev) != GGML_BACKEND_DEVICE_TYPE_CPU) ||
                     !ggml_backend_dev_supports_op(dev, cur)) {
                 ggml_flash_attn_ext_add_indexed_bias(cur, nullptr, nullptr);
                 cur->src[3] = dense_bias_mask();
