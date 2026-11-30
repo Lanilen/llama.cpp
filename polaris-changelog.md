@@ -3,6 +3,23 @@
 What changed in the fork's `polaris` branch at each landing and each upstream merge, with the measurements that
 accepted it, newest first. [FORK.md](FORK.md) describes the fork as it is; this file is its history.
 
+## 2026-12-01: a split's host inputs queued on NVIDIA
+
+`polaris` 943f1de7d → the merge of `moe-tuning` with `vk-async-input-mt` 611481e05 merged into it.
+- **Vulkan opts into the scheduler's `fast_async_host_input` on NVIDIA:** a split's host inputs are queued and
+  synchronized once instead of one blocking copy each; the staging buffer holds one pending write at a time (a second
+  synchronizes first). `GGML_VK_FAST_ASYNC_INPUT=1` / `0` forces it on / off on every device.
+- **RTX 4070 Ti** (14600KF, minimal desktop), Inkling 2 Mini UD-Q4_K_XL with the DSpark kit, on against off, the same
+  answers at temperature 0: review 53.34 → 54.99 tok/s, notes 60.79 → 63.16; at temperature 1.0 (ten passes) 49.88 →
+  50.98 and 53.12 → 54.16; prompts +2.5–3%. The injection 1.61 → 0.48 ms a step, the draft 2.25 → 1.96. Without the
+  drafter flat. The default (nothing set) took the fast path in the gated build: +1.8 / +3.5%.
+- **Not on AMD:** on the 1920X + R9700 the same change made every verify step slower (Inkling 2 Mini +5.0–5.8% with
+  or without the graphics queue, Flash-Next with MTP +7–9%; the draft 1.88 → 2.67 ms, the injection 0.45 → 0.79), and
+  an RX 480's hot spare +2%; the canary failed q4, q6 and rx on step time. Gated, the canary passes with the AMD step
+  times on their references (q4 34.27 ms against 34.52, q6 41.44 against 41.59, rx 65.08 against 64.78).
+- **Checks:** moe-check on the 4070 Ti before the gate (all pass but upstream's two known failures; NVIDIA's path is
+  unchanged by the gate); the landed code is the tested tree's.
+
 ## 2026-11-30: the release wait's settle rule made opt-in
 
 `polaris` ddd24dc8f → the merge of `moe-tuning` with `moe-hot-spare` 4f723bc2a merged up.

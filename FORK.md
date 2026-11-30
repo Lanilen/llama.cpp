@@ -338,6 +338,12 @@ apply to any such model, with or without the cache:
 - **Polling the GPU instead of sleeping** (`GGML_VK_SPIN_WAIT=N`, opt-in): a split model's host blocks on the GPU once
   a layer, and a blocking wait returns through an interrupt and the scheduler; with this the host polls the semaphore
   for up to N µs first.
+- **A split's host inputs queued, on NVIDIA** (branch `moe-tuning`): Vulkan reports `fast_async_host_input`, so the
+  scheduler queues every host input of a split and synchronizes once, not once an input with a blocking copy (each
+  ~0.1 ms). On the RTX 4070 Ti the DSpark drafter's input injection drops from 1.6 to 0.5 ms a step: Inkling 2 Mini's
+  everyday requests +2–4% at temperature 0, +2% at 1.0, the same answers. On RADV the queued writes cost more than the
+  blocking ones (the R9700's verify steps +5–9%, an RX 480's +2%), so AMD keeps the old path;
+  `GGML_VK_FAST_ASYNC_INPUT=1` / `0` forces it on / off on every device.
 - **Inkling 2's bias-mask chain kept whole** (branch `moe-tuning`): the mask's own cast, a view, and with a drafter
   the conv state stores' nodes (recurrent rollback) landed inside the chain, and its fusion stopped matching in those
   layers (prompts 17–21% slower with the DSpark drafter on the R9700, 5–7% now). The optimizer moves them to just
