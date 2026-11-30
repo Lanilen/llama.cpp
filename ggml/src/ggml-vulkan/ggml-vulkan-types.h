@@ -1763,4 +1763,5 @@ struct ggml_backend_vk_device_context {
     bool is_integrated_gpu;
     std::string pci_bus_id;
     int op_offload_min_batch_size;
+    bool fast_async_input;
 };
