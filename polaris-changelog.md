@@ -3,6 +3,25 @@
 What changed in the fork's `polaris` branch at each landing and each upstream merge, with the measurements that
 accepted it, newest first. [FORK.md](FORK.md) describes the fork as it is; this file is its history.
 
+## 2026-11-30: the attention bias's dense cap by batch size
+
+`polaris` 20d589c18 → the merge of `moe-tuning` with `vk-fa-bias` 9849dc440 merged into it.
+- **Inkling 2 Mini's per-head bias mask** stays dense up to 1 GiB for batches of up to 16 tokens (answers and draft
+  checks, `LLAMA_ATTN_BIAS_DENSE_SMALL_MIB`) and up to 64 MiB for larger ones (prompts, `LLAMA_ATTN_BIAS_DENSE_MIB`,
+  was 1 GiB for every batch); `LLAMA_ATTN_BIAS_DENSE_MIB=0` still takes the indexed bias for every batch. This is the
+  rule the entry below held the plain 64 MiB default for.
+- **Prompts**, against the old cap, UD-Q4_K_XL: on the 1920X + R9700 `-ub 2048` at 2k / 4k of context 2,368 / 2,342 → 2,470 /
+  2,418 tok/s, `-ub 512` at 16k 1,452 → 1,547, the 32k preset's everyday prompts 2,029 / 2,009 → 2,085 / 2,055 tok/s;
+  on an RX 480 with the experts in system memory, `-ub 1024` at 2k / 4k 105.9 / 103.7 → 108.6 / 114.7, at 8k 57.7 →
+  62.2 (the earlier test). A prompt's first batch, at depth 0, is 1–3% slower (2,739 → 2,723; 2,141 → 2,119; 109.6 →
+  106.6). A 250k prompt of the 256k preset 874 → 880 tok/s.
+- **Answers** take the same time a verify step, or a little less: the 32k preset's everyday requests 28.6 / 29.5 →
+  27.6 / 28.7 ms (review's text changed with the prompt's rounding, and its drafts were accepted less often: 96.3 →
+  88.2 tok/s), the 256k preset after the 250k prompt 62.3 → 60.5 ms at temperature 0. The plain 64 MiB cap took 64.5
+  ms there.
+- **Checks:** the landed code is the measured branch's (bias-small-dense b51343e3e), built and run on the 1920X +
+  R9700 and an RX 480.
+
 ## 2026-11-30: two pieces of the 2600X + RX 460 branch
 
 `polaris` adea74ca2 → the merge of `moe-tuning` (with `moe-hot-spare` and `moe-predictor` merged up). From the work on

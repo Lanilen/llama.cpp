@@ -935,7 +935,8 @@ contract [#32740](https://github.com/ggml-org/llama.cpp/pull/32740); with the gr
 moved out of it before the merge, `9cd1953`). It lifts Vulkan's limit of ubatch × context for Inkling 2 Mini: 256k of
 context on one R9700 with `-ub 2048` ([docs/inkling2-mini.md](docs/inkling2-mini.md#long-context)). Two changes of
 the fork's: the CPU's support for the op (upstream still declines it, so `test-backend-ops` skipped every indexed case
-as "not supported"), and the per-head mask kept for small batches (`LLAMA_ATTN_BIAS_DENSE_MIB`), where it is faster.
+as "not supported"), and the per-head mask kept for answers and draft checks (`LLAMA_ATTN_BIAS_DENSE_SMALL_MIB`, 1 GiB) and
+small prompt batches (`LLAMA_ATTN_BIAS_DENSE_MIB`, 64 MiB), where it is faster.
 With it, all 39 indexed cases pass against the CPU on every Vulkan path of the RTX 4070 Ti, the R9700 and an RX 480,
 and the whole flash-attention suite on each card.
 

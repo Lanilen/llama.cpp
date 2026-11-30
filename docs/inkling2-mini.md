@@ -427,10 +427,16 @@ the distances (one int32 a query and cell) and a small table per query and head,
   kernels** its open [#32898](https://github.com/ggml-org/llama.cpp/pull/32898) by 0cc4m (every path: scalar,
   coopmat1 and its flip, coopmat2, Intel's), and the **graph side** pwilkin's, written for #32740 and moved out of it
   before the merge.
-- **Small batches keep the mask.** The fork's fused mask is faster where it is small: with the indexed bias for every
-  batch, answers at 250k cells came at 24 tokens a second against 33, and prompts at the same ubatch 3% slower on the
-  R9700 (6% on an RX 480). The graph keeps the per-head mask while its F32 size is at most `LLAMA_ATTN_BIAS_DENSE_MIB`
-  (1024 by default; 0 takes the indexed bias always): every answer and draft check, and short prompts.
+- **Small batches keep the mask.** The fork's fused mask is faster for answers and draft checks: with the indexed
+  bias for every batch, answers at 250k cells came at 24 tokens a second against 33. A batch of up to 16 tokens keeps
+  the per-head mask while its F32 size is at most `LLAMA_ATTN_BIAS_DENSE_SMALL_MIB` (1024 by default), a larger batch
+  while it is at most `LLAMA_ATTN_BIAS_DENSE_MIB` (64 by default; 0 takes the indexed bias for every batch). A prompt
+  batch's mask grows with the context (1024 tokens at 8k: 768 MiB), and past the first batch the indexed bias reads
+  it faster. Against 1024 MiB for every batch, on the R9700 with UD-Q4_K_XL: `-ub 2048` prompts at 2k / 4k of context 2,368 /
+  2,342 → 2,470 / 2,418 tok/s, `-ub 512` at 16k 1,452 → 1,547, the everyday prompts of the 32k preset +3%; an RX 480
+  with the experts in system memory, `-ub 1024` at 2k / 4k 105.9 / 103.7 → 108.6 / 114.7. A prompt's first batch, at
+  depth 0, is 1–3% slower. Answers take the same time a verify step (the 32k preset 28.6 / 29.5 → 27.6 / 28.7 ms, the
+  256k preset at 250k cells 62.3 → 60.5 ms), where a 64 MiB cap for every batch took 64.5.
 - **The old path** in the same build: `GGML_VK_DISABLE_FA_INDEXED_BIAS=1`.
 - **The logits** against the per-head mask: mean KL divergence 0.0017–0.0036 (chunks of 4k and 16k, prose and code),
   the same top token 98.2–98.9% of the time. The flip path adds the bias in F32 as the CPU's reference does; the mask
