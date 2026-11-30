@@ -3,6 +3,17 @@
 What changed in the fork's `polaris` branch at each landing and each upstream merge, with the measurements that
 accepted it, newest first. [FORK.md](FORK.md) describes the fork as it is; this file is its history.
 
+## 2026-11-30: the release wait's settle rule made opt-in
+
+`polaris` ddd24dc8f → the merge of `moe-tuning` with `moe-hot-spare` 4f723bc2a merged up.
+- **`LLAMA_MOE_FREE_SETTLE_MS` is off by default** (landed earlier the same day at 20 ms, below). On the 1920X +
+  R9700 with Flash-Next UD-Q6_K_XL's 20900 MiB hot spare, the free memory pauses for 20 ms before the released cache
+  is all back, and the compute buffer came on top of it: the lab canary's released 16384-token prompt took 184 s
+  against the recorded 64 s (three runs alike), and in another run the card was lost. With the rule off the canary
+  passed (63.7 s, the restore 2.08 s against 2.09). Q4, GLM-5.3-Flash and the RX480x2 setup had passed with it.
+- **For small cards:** the 2 GB RX 460, where the free memory a released 640 MiB cache leaves settles at ~87% of it,
+  sets `LLAMA_MOE_FREE_SETTLE_MS=20` (each released prompt about 2 s faster).
+
 ## 2026-11-30: the attention bias's dense cap by batch size
 
 `polaris` 20d589c18 → the merge of `moe-tuning` with `vk-fa-bias` 9849dc440 merged into it.
