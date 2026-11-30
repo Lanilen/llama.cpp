@@ -15334,6 +15334,12 @@ static void ggml_backend_vk_set_tensor_2d_async(ggml_backend_t backend, ggml_ten
     bool ret = ggml_vk_buffer_write_2d_async(cpy_ctx, buf, dst_offset, data, stride_data, stride_tensor, size, n_copies);
 
     if (!ret) {
+        // sync_staging holds one write at a time: one still waiting for its memcpy is synchronized first
+        if (ctx->sync_staging_write_pending) {
+            ggml_vk_synchronize(ctx);
+            cpy_ctx = ggml_vk_async_on_transfer_queue(ctx, size*n_copies) ? ggml_vk_get_transfer_ctx(ctx) : ggml_vk_get_compute_ctx(ctx);
+        }
+        ctx->sync_staging_write_pending = true;
         const size_t staging_size = size * n_copies;
         ggml_vk_ensure_sync_staging_buffer(ctx, staging_size);
         ggml_vk_sync_buffers(nullptr, cpy_ctx);
@@ -15612,6 +15618,7 @@ void ggml_vk_synchronize(ggml_backend_vk_context * ctx) {
         ctx->compute_ctx.reset();
     }
     ctx->read_staging_used = 0;
+    ctx->sync_staging_write_pending = false;
 }
 
 static void ggml_backend_vk_synchronize(ggml_backend_t backend) {
@@ -18757,6 +18764,14 @@ static vk::PhysicalDeviceType ggml_backend_vk_get_device_type(int device_idx) {
     return props.properties.deviceType;
 }
 
+static uint32_t ggml_backend_vk_get_device_vendor_id(int device_idx) {
+    GGML_ASSERT(device_idx >= 0 && device_idx < (int) vk_instance.device_indices.size());
+
+    vk::PhysicalDevice device = vk_instance.instance.enumeratePhysicalDevices()[vk_instance.device_indices[device_idx]];
+
+    return device.getProperties().vendorID;
+}
+
 static std::string ggml_backend_vk_get_device_pci_id(int device_idx) {
     GGML_ASSERT(device_idx >= 0 && device_idx < (int) vk_instance.device_indices.size());
 
@@ -18840,7 +18855,8 @@ static void ggml_backend_vk_device_get_props(ggml_backend_dev_t dev, struct ggml
         /* .buffer_from_host_ptr  = */ false,
         /* .events                = */ true,
         /* .mmap_support          = */ !ctx->is_integrated_gpu,
-        /* .fast_async_host_input = */ false,
+        // the scheduler queues a split's host inputs and synchronizes once, not once an input; see fast_async_input
+        /* .fast_async_host_input = */ ctx->fast_async_input,
     };
 }
 
@@ -19724,6 +19740,9 @@ static ggml_backend_dev_t ggml_backend_vk_reg_get_device(ggml_backend_reg_t reg,
         std::lock_guard<std::mutex> lock(mutex);
         if (!initialized) {
             const int min_batch_size = getenv("GGML_OP_OFFLOAD_MIN_BATCH") ? atoi(getenv("GGML_OP_OFFLOAD_MIN_BATCH")) : 32;
+            // queued host inputs: on by default on NVIDIA only. On RADV (R9700, RX 480) the queued writes cost more than the
+            // blocking ones (verify steps +2..9%); GGML_VK_FAST_ASYNC_INPUT=1 / 0 forces them on / off on every device
+            const char * fast_async_env = getenv("GGML_VK_FAST_ASYNC_INPUT");
             for (int i = 0; i < ggml_backend_vk_get_device_count(); i++) {
                 ggml_backend_vk_device_context * ctx = new ggml_backend_vk_device_context;
                 char desc[256];
@@ -19734,6 +19753,8 @@ static ggml_backend_dev_t ggml_backend_vk_reg_get_device(ggml_backend_reg_t reg,
                 ctx->is_integrated_gpu = ggml_backend_vk_get_device_type(i) == vk::PhysicalDeviceType::eIntegratedGpu;
                 ctx->pci_bus_id = ggml_backend_vk_get_device_pci_id(i);
                 ctx->op_offload_min_batch_size = min_batch_size;
+                ctx->fast_async_input = fast_async_env ? atoi(fast_async_env) != 0 :
+                                        ggml_backend_vk_get_device_vendor_id(i) == VK_VENDOR_ID_NVIDIA;
                 devices.push_back(new ggml_backend_device {
                     /* .iface   = */ ggml_backend_vk_device_i,
                     /* .reg     = */ reg,
