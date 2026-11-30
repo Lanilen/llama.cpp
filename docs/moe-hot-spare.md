@@ -507,6 +507,10 @@ the RX 480s and 16384 on the R9700): prompts 2.6× as fast on the 1920X + RX480x
 
 - **A batch that releases the cache** waits for the cache's uploads, frees its GPU memory (keeping the scores and the
   resident set), waits until the driver reports that memory free, and reserves the compute buffers for `-ub` tokens.
+  The wait ends when 90% of the cache shows as free, or once the free memory has held for 20 ms
+  (`LLAMA_MOE_FREE_SETTLE_MS`), at 2 s at most. The second rule is for drivers that never show that much: on a 2 GB
+  RX 460 (RADV) the free memory a released 640 MiB cache leaves settles at about 87%, so every released prompt
+  waited the full 2 s; with the rule each is about 2 s faster, and no more memory lands in system memory.
 - **The next batch that keeps it** frees those buffers, allocates the cache again, uploads its experts in the
   background (the resident set if it came from `--moe-cache-hot`, otherwise the refresh fills the slots from the
   scores) and reserves compute buffers for the batches that keep the cache. Each switch back costs one upload of the
@@ -966,6 +970,7 @@ and the other options.
 | `LLAMA_MOE_CACHE_COPY_NT=0` | the copies to the staging memory use memcpy instead of non-temporal stores. The stores are the default: they skip reading the destination lines and leave the caches to the CPU's experts (on the 1920X with 4 threads, 29.5 GB/s instead of 20) |
 | `LLAMA_MOE_CACHE_REFILL_BG=1` | the full rebalances (the refill of `--moe-cache-refill`, and the first rebalance after a prompt without `--moe-cache-hot`) run in the background over the next ubatches, staging what fits without waiting, instead of stalling the generation until all their uploads are done |
 | `LLAMA_MOE_CACHE_STAGING_MIB=N` | the staging memory of the uploads (default: two halves of 8 tokens of the budget, at least 64 MiB each, and 512 MiB each with `LLAMA_MOE_CACHE_REFILL_BG=1`) |
+| `LLAMA_MOE_FREE_SETTLE_MS=N` | the wait after a release also ends once the free memory has held for N ms (default 20; -1: only the 90% target or 2 s) |
 
 **The scheduler and Vulkan**
 
@@ -988,6 +993,7 @@ and the other options.
 | `GGML_SCHED_TIMING=1` | at exit, time per graph in each backend's copies (and how long they waited for each other backend) and computes |
 | `GGML_VK_HOST_TIMING=1` | Vulkan: host time of each graph_compute by phase, and its queue submits |
 | `GGML_VK_PERF_LOGGER=1` | Vulkan (upstream): GPU time of each operation; it adds a barrier per operation, so short operations look longer than they are |
+| `LLAMA_MOE_FREE_TRACE=1` | logs the free memory as it changes while a release or a restore waits for it |
 | `LLAMA_MOE_TRACE_OFF=1` | `llama-moe-trace` runs without recording, to time the same run |
 
 ### Environment variables on `moe-predictor`
