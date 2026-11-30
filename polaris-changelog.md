@@ -3,6 +3,36 @@
 What changed in the fork's `polaris` branch at each landing and each upstream merge, with the measurements that
 accepted it, newest first. [FORK.md](FORK.md) describes the fork as it is; this file is its history.
 
+## 2026-11-30: two pieces of the 2600X + RX 460 branch
+
+`polaris` adea74ca2 → the merge of `moe-tuning` (with `moe-hot-spare` and `moe-predictor` merged up). From the work on
+Inkling 2 Mini GSQ-RCO on a 2600X + RX 460 2 GB, the parts that are not specific to that machine, each on the feature
+branch that owns its code:
+- **The hot spare's release wait settles** (`moe-hot-spare`). After a release the cache waited for 90% of its memory
+  to show as free, up to 2 s. On the RX 460 (RADV) the free memory a released 640 MiB cache leaves settles at about
+  87%, so every released prompt waited the full 2 s. The wait now also ends once the free memory has held for 20 ms
+  (`LLAMA_MOE_FREE_SETTLE_MS`, -1 off); the restore keeps its full target. On the 2600X + RX 460, 48-token released
+  prompts 8.6 → 7.2 s and 512-token ones 15.3 → 13.4 s, with no more memory in GTT. `LLAMA_MOE_FREE_TRACE=1` logs the
+  free memory while a release or restore waits. On the RX 480s (8 GB) no batch released in the tests (the fit keeps
+  the cache), so the rule changes nothing there.
+- **`GGML_CPU_OP_STATS` sees an output head on the CPU** (`moe-tuning`): graphs without a MUL_MAT_ID get a group of
+  their own, a MUL_MAT counts its weights' bytes, and `GGML_CPU_OP_STATS_SKIP=N` leaves out the first N graphs.
+- **Not landed:**
+  - `vk-mmvq-iq`, int8 mat-vecs for IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS and IQ4_NL. They are correct on the R9700 (114 +
+    305 op tests). But a dense one-token mat-vec there is 1.7x slower than the float path, and Inkling GSQ-RCO
+    generates 72.4 tok/s against 76.3. On GCN4 the driver emulates the int8 dot, and the float path stays 2x faster
+    there too.
+  - A 64 MiB default for `LLAMA_ATTN_BIAS_DENSE_MIB` (was 1 GiB): 1024-token prompts at 8k came 6.4% faster on the
+    R9700 (2,069 → 2,201 tok/s) and 7.8% faster on an RX 480 (57.7 → 62.2), the same at 16k and 32k, and single
+    tokens within 1%. But it would also move a 3-5 token draft check at 250k cells to the indexed bias, where the
+    guide measured answers at 24 tok/s against 33. So it waits for a rule that keeps small batches dense. The 2 GB
+    card runs with 0: the per-head mask grew its compute buffer past the card from a ~6k context.
+- **Checks:** the code is that of the test build measured above on the 1920X + R9700 and an RX 480, without
+  `vk-mmvq-iq` and the bias default; the cache tests (`ctest -L moe`) on the 14600KF with lavapipe as
+  the Vulkan device: 69 of 78 pass; the other 9 (offload-fast, kit, predictor-start: lavapipe makes no offload
+  copies and fails a background upload) fail the same way with the old wait (`LLAMA_MOE_FREE_SETTLE_MS=-1`); the
+  CPU fusion check passes. No GPU run on the RTX 4070 Ti for this landing.
+
 ## 2026-11-29: sampled drafts and their exit for Inkling 2 Mini's drafter
 
 `polaris` 6bde198c5 → the merge of `spec-prob-exit` (c3369e53c, a branch of `polaris` 6bde198c5).

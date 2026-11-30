@@ -301,7 +301,8 @@ GB/s for the same kernels on weights already in the CPU's caches.
   the 2600X + RX 460 2 GB. On the 1920X (Zen 1) a 4096 × 14336 mat-mul at one token takes 0.64 ms (IQ1_S) and 0.90 ms
   (IQ1_M) against 9.74 and 13.9 ms. Upstream needs only the two `#if` lines; that change is proposed there.
 - **`GGML_CPU_OP_STATS=1`:** prints each CPU op's wall time, its threads' work, and the experts' GB/s by weight type,
-  per batch size, at exit.
+  per batch size, at exit; graphs without a MUL_MAT_ID (an output head kept on the CPU) in a group of their own, and
+  `GGML_CPU_OP_STATS_SKIP=N` leaves out the first N graphs.
 
 **On the ladder** (rung 7, the four settings together): a verify step 13.8% shorter on the 1920X + RX480x2, where the
 CPU computes a third of the selected experts, and 8.0% (Q4) and 8.7% (Q6) shorter on the 1920X + R9700, where it
