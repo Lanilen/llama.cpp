@@ -3,6 +3,23 @@
 What changed in the fork's `polaris` branch at each landing and each upstream merge, with the measurements that
 accepted it, newest first. [FORK.md](FORK.md) describes the fork as it is; this file is its history.
 
+## 2026-12-02: MoE expert predictor runtime and training pipeline fixes
+
+`polaris` 38fac8f67 → `pred-runtime-fix` (90192c620, merged `bfdabe37c`) + `pred-pipeline-fix` (7dd6dc0ed, merged `4f2daf240`) + empirically calibrated defaults.
+- **Runtime fixes (`llama-moe-cache`, `llama-context`, `llama-graph`, `llama-completion`, `llama-moe-predictor-check`):**
+  - Speculative decoding rollback (`R1`): rollback-safe `pending_gen` state prevents rejected DSpark/MTP draft tokens from corrupting `live64`/`ctx512`/`answer*` maps, cadence, and `pred_gen_tok`.
+  - Prompt tail & SWA-safe prefix-cache reset (`R2`/`R4`): handles prompt tails of any length without leaking into answer maps, skips 1-token server warmup starts, and resets predictor state on new conversations sharing a cached system prefix without falsely resetting SWA Turn-2 checkpoint restores.
+  - Per-layer decay & released-prompt restore (`R3`/`R6`): decays `live64`/`ctx512`/`answer*` per layer (matching `prep.py` on looped models) and runs an immediate prediction on released-prompt restore so the cache reloads the new answer's set rather than stale prior experts.
+  - Configurable horizon blending (`T1`, `LLAMA_MOE_PREDICTOR_HORIZON`), `llama-completion` multi-turn boundary notification (`R5`), and dynamic `min(n_expert/2, 164)` parity checking in `llama-moe-predictor-check` (`M1`).
+- **Training & export pipeline (`tools/moe-trace`, `tools/moe-predictor`):**
+  - `moe-trace` records `conv_starts` for packed multi-conversation files and `prep.py` resets `live64`/`ctx512`/`context`/`prev_answer`/`hid_pre` at conversation boundaries (`D2`); `common.py` adds deterministic hash-stratified splitting (`D1`) and `MOE_PRED_EXCLUDE`.
+  - `train.py` / `train_pre.py` align probes to exact live lag-1 hidden states (`t = hpos + 1`, `T3`), zero-mask dead `w[answer*, :, 0]` weights, support single-horizon v1 `.moepred` export (`T1`), `map_location="cpu"` loading, and opt-in `--horizon-mask` / `--answer-weight` / `--val-frac` / `--target-decay`. Three-model ablations (Qwen3.8-Flash-Next, Inkling 2 Mini, GLM-5.3-Flash) showed unmasked horizons and uniform sample weighting beat masking/`inv_sqrt` on replay 3-for-3, so those remain the defaults.
+- **Measurements (Inkling 2 Mini single-horizon `128` retrain vs published `v5`):**
+  - **14600KF + RTX 4070 Ti** (minimal desktop, UD-Q4_K_XL + DSpark Draft Kit, `8000 MiB` hot spare, temperature 0): on `requests.py` (`review` / `notes` / `code`, 4 measured passes/arm), `53.48 / 57.33 / 53.50` (`v5`, 92.73% hits) → **`53.62 / 60.81 / 56.93 tok/s`** (**93.10% hits**, fewer swaps); on multi-turn + prefix-reset (`ti_pred_ab`), `49.77` (no pred) / `51.61` (`v5`) → **`53.82 tok/s`** (+8.1% / +4.3%, `14.04 ms/evtok`). At `3500 MiB` (`6500 MiB` desktop-safe), live hits moved `71.14% → 72.38%` (+1.24 pts).
+  - **1920X + RX 480** (`5000 MiB` hot spare, 9-answer chat sequence, 256 tok/req): `Q8_0` `14.01` (spare) / `14.72` (`v5`) → **`14.75 tok/s`** (`after A/W` `+0.30–0.41 pts`); `Q4_K_M` `16.99` / `17.44` → **`17.46 tok/s`** (`cold/after A/W` `+0.15–0.43 pts`, −4% swaps).
+  - Offline replay (`inkling2-all`, 718 traces): `c25/p` `69.7/70.1/70.1% → 70.3/70.9/71.0%`; `c43/p` `83.9/84.3/84.4% → 84.3/84.9/85.1%`.
+- **Checks:** 86/86 `ctest -L moe` (including `predictor-horizon`, `predictor-edges`, `predictor-mtp` across `qwen4exp`, `glm5-next`, `inkling2_loop`), `moe-check --quick` on the RTX 4070 Ti, `ty check`, `check-docs.py`, and `selftest.py --loop --check` all pass.
+
 ## 2026-12-01: a split's host inputs queued on NVIDIA
 
 `polaris` 943f1de7d → the merge of `moe-tuning` with `vk-async-input-mt` 611481e05 merged into it.
