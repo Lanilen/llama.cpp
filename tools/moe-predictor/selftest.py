@@ -45,6 +45,9 @@ def make_traces(d, loop, n_traces=10, seed=0):
                 "layers": [{"il": il, "phys": p, "n_expert": NE} for il, p in zip(slots, phys_of)],
                 "segments": segs, "tokens": rng.integers(0, n_vocab, size=T).tolist(),
                 "hidden": {"layers": HID, "stride": 16, "n_embd": NEMB, "positions": hpos}}
+        if t == 1:
+            # trace synth-001 packs two independent conversations: counts must reset at conv_starts[1] = 460
+            meta["conv_starts"] = [0, 460]
         json.dump(meta, open(f"{d}/{name}.json", "w"))
     np.save(f"{d}/tok-embd.npy", rng.standard_normal((n_vocab, NEMB)).astype(np.float16))
     return slots, phys_of
@@ -93,6 +96,14 @@ def main():
     check(got.shape == (PHYS, NE) and np.allclose(got, want), f"the context counts pool the passes (core rows {want[2].sum():.0f} and "
           f"{want[3].sum():.0f} uses, other rows {want[0].sum():.0f})")
     check(z["ids"].shape[1:] == (len(slots), K), f"the answers keep every trace column: ids {z['ids'].shape}")
+    # synth-001 has conv_starts=[0, 460]: answer 1 (starts at 520) must only count tokens [460, 520) and have zero prev_answer
+    z1 = np.load(f"{work}/synth-001.npz")
+    ids1 = np.load(f"{tr}/synth-001.npy")
+    want1 = np.zeros((PHYS, NE))
+    for s, p in enumerate(phys_of):
+        np.add.at(want1[p], ids1[460:int(z1["starts"][1]), s].astype(np.int64).ravel(), 1.0)
+    check(np.allclose(z1["ctx"][1, 2], want1) and float(z1["ctx"][1, 4].sum()) == 0.0 and float(z1["ctx_pre"][1, 2].sum()) == 0.0,
+          "conv_starts resets context/prev_answer/ctx_pre at packed conversation boundaries")
 
     tr_args = ["--epochs", "1", "--rank", "16", "--sim", "1.0"]   # train_pre.py rebuilds the model with train.py's default probes
     out = run([py, f"{HERE}/train.py", "--hid-last-only", "--save", f"{d}/main.pt"] + tr_args, env, log)
@@ -114,6 +125,12 @@ def main():
             check(n_layer == PHYS and layers == list(range(PHYS)), f"{f}.gguf: {n_layer} layers, named {layers} (the physical ones)")
         else:
             check(n_layer == PHYS and layers is None, f"{f}.gguf: {n_layer} layers, not named (all of the model's)")
+        if f == "main":
+            w_t = next(t for t in r.tensors if t.name == "head.128.w")
+            w_arr = np.array(w_t.data, dtype=np.float32)  # (NL, NF, nb)
+            # answer, answer32, answer8 are maps 5, 6, 7; bucket 0 is index 0
+            ans_b0 = float(np.abs(w_arr[:, 5:8, 0]).max())
+            check(ans_b0 == 0.0, f"main.gguf: answer* weights at bucket 0 are zero (max={ans_b0:g})")
     if args.check:
         for f in ("main", "start"):
             r = subprocess.run([args.check, f"{d}/{f}.gguf", f"{d}/{f}.vec"], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)

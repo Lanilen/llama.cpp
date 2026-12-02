@@ -58,12 +58,13 @@ def store(names):
             np.zeros(m["shape"], m["dtype"]) for k, m in meta.items()}
 
 def source(name):
-    return name.rsplit("-", 1)[0]
+    return name.rsplit("-", 1)[0] if "-" in name else name
 
 def split(names):
-    """every 5th trace of each source is held out (by name order), the rest trains; with HOLDOUT=src1,src2 the
-    traces of those sources are held out instead (and none of them trains); HOLDOUT=all holds out everything, to score
-    a saved model (train.py --load) on other traces"""
+    """stratified 80/20 train/test split by source (deterministic hash order, so every multi-trace source appears in
+    both train and test). Set MOE_PRED_SPLIT=legacy for the older every-5th (i % 5 == 2) rule; with HOLDOUT=src1,src2
+    the traces of those sources are held out instead (and none of them trains); HOLDOUT=all holds out everything, to
+    score a saved model (train.py --load) on other traces"""
     if os.environ.get("HOLDOUT"):
         held = set(os.environ["HOLDOUT"].split(","))
         test = {n for n in names if source(n) in held or "all" in held}
@@ -71,11 +72,24 @@ def split(names):
     by = {}
     for n in sorted(names):
         by.setdefault(source(n), []).append(n)
-    test = {n for v in by.values() for i, n in enumerate(v) if i % 5 == 2}
+    if os.environ.get("MOE_PRED_SPLIT") == "legacy":
+        test = {n for v in by.values() for i, n in enumerate(v) if i % 5 == 2}
+        return sorted(set(names) - test), sorted(test)
+    test = set()
+    for v in by.values():
+        if len(v) < 2:
+            continue
+        ordered = sorted(v, key=lambda n: hashlib.sha1(n.encode()).hexdigest())
+        n_test = max(1, round(len(ordered) * 0.2))
+        test.update(ordered[:n_test])
     return sorted(set(names) - test), sorted(test)
 
 def names():
-    return sorted(os.path.basename(f)[:-4] for f in glob.glob(f"{WORK}/*.npz"))
+    all_n = sorted(os.path.basename(f)[:-4] for f in glob.glob(f"{WORK}/*.npz"))
+    excl = [p.strip() for p in os.environ.get("MOE_PRED_EXCLUDE", "").split(",") if p.strip()]
+    if excl:
+        all_n = [n for n in all_n if not any(n.startswith(p) for p in excl)]
+    return all_n
 
 class Trace:
     def __init__(self, name, hidden=False):

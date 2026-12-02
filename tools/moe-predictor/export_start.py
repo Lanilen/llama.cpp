@@ -23,13 +23,13 @@ ap.add_argument("--vectors", default="")
 ap.add_argument("--n-vectors", type=int, default=24)
 ap.add_argument("--name", default="expert start predictor (turn text)", help="general.name of the file")
 args = ap.parse_args()
-pk, mk = torch.load(args.pre), torch.load(args.main)
+pk, mk = torch.load(args.pre, map_location="cpu"), torch.load(args.main, map_location="cpu")
 assert pk["no_hidden"] and not pk["no_text"]
 st = {k: v.float().cpu().numpy() for k, v in pk["state"].items()}
 prior = mk["prior"].numpy()
 NL, NE = prior.shape
 N_EMBD, KU = pk["n_embd"], pk["n_expert_used"]
-HS = [128, 512]
+HS = [int(h) for h in pk.get("horizons", mk.get("horizons", [128, 512]))]
 MAPS = ["live64", "ctx512", "context", "prev_answer", "prior"]
 SCALE = 100.0
 
@@ -67,11 +67,12 @@ print(f"wrote {args.out}: {os.path.getsize(args.out) / 2**20:.1f} MiB")
 
 if args.vectors:
     # the torch start model on held-out answers: raw maps, the turn's mean embedding (unscaled), its predictions
-    sys.argv = [sys.argv[0], "--end", args.main, "--no-hidden", "--rank", str(pk["rank"]), "--epochs", "0"]
+    sys.argv = [sys.argv[0], "--end", args.main, "--no-hidden", "--rank", str(pk["rank"]),
+                "--horizons", ",".join(map(str, HS)), "--epochs", "0"]
     import train_pre as TP
     TP.model.load_state_dict(pk["state"]); TP.model.eval()
     rng = np.random.default_rng(0)
-    picks = rng.choice(len(TP.TE["lens"]), args.n_vectors, replace=False)
+    picks = rng.choice(len(TP.TE["lens"]), args.n_vectors, replace=len(TP.TE["lens"]) < args.n_vectors)
     with open(args.vectors, "wb") as f:
         # header: n, n_layer, n_expert, n_maps, n_embd, hidden layers, reads the turn embedding, horizons
         np.array([len(picks), NL, NE, len(MAPS), N_EMBD, 0, 1, len(HS)], np.int32).tofile(f)

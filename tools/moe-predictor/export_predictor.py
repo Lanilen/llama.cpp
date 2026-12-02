@@ -34,10 +34,11 @@ ap.add_argument("checkpoint")
 ap.add_argument("out")
 ap.add_argument("--vectors", default="", help="also write test vectors from the held-out traces to this file")
 ap.add_argument("--n-vectors", type=int, default=24)
+ap.add_argument("--every", type=int, default=0, help="prediction cadence (tokens) written to GGUF (0 = checkpoint default, 16)")
 ap.add_argument("--name", default="expert predictor", help="general.name of the file")
 args = ap.parse_args()
 
-ck = torch.load(args.checkpoint)
+ck = torch.load(args.checkpoint, map_location="cpu")
 if ck.get("no_hidden"):
     raise SystemExit("a predictor trained with --no-hidden has no exported form (version 1 reads the hidden rows)")
 N_EMBD, KU = ck["n_embd"], ck["n_expert_used"]
@@ -62,7 +63,7 @@ w.add_array(a + "hidden_slots", list(slots))
 w.add_array(a + "maps", list(maps))
 w.add_array(a + "buckets", [int(x) for x in B])
 w.add_array(a + "horizons", [int(x) for x in HS])
-w.add_uint32(a + "every", 16)
+w.add_uint32(a + "every", int(args.every or ck.get("every", 16)))
 w.add_float32(a + "norm_eps", 1e-5)
 w.add_float32(a + "map_eps", 1e-4)
 

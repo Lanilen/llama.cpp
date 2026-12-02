@@ -91,24 +91,46 @@ def one(name):
     if not segs:
         return name, 0
     gen_all = [(s, e) for s, e, k in meta["segments"] if k == "generated"]
+    # conversation boundaries inside packed traces (written by llama-moe-trace from build_corpus.py's "conversations",
+    # or derived from the original conversation json if still on disk): counts reset at each new conversation so
+    # unrelated chats in a pack do not bleed into live64/ctx512/context/prev_answer
+    raw_cs = meta.get("conv_starts")
+    if raw_cs is None and meta.get("conversation") and os.path.exists(meta["conversation"]):
+        try:
+            conv_doc = json.load(open(meta["conversation"]))
+            if isinstance(conv_doc, dict) and isinstance(conv_doc.get("conversations"), list):
+                seg_starts = [int(seg[0]) for seg in meta["segments"]]
+                sys_off = max(0, len(seg_starts) - len(conv_doc.get("messages", [])))
+                raw_cs = [seg_starts[int(c["message"]) + sys_off] for c in conv_doc["conversations"]
+                          if isinstance(c, dict) and "message" in c and 0 <= int(c["message"]) + sys_off < len(seg_starts)]
+        except Exception:
+            raw_cs = None
+    conv_starts = sorted({0} | {int(x) for x in (raw_cs or []) if 0 <= int(x) < len(ids)})
     hpos = np.asarray(meta["hidden"]["positions"]) if meta.get("hidden") else np.zeros(0, int)
     hid = np.load(f"{DATA}/{name}.hid.npy", mmap_mode="r") if len(hpos) else None
     ds = [0.5 ** (1 / h) for h in HLS]
     sc = [np.zeros(NL * NE) for _ in HLS]
     allc = np.zeros(NL * NE)
     at = 0
+    cur_conv = 0
     starts, lens, ctx, ids_out, hid_out, hid_rel, hid_ans = [], [], [], [], [], [], []
     ctx_pre, hid_pre, turn_emb, turn_len = [], [], [], []
     toks = meta["tokens"]
     for i, (s, e) in enumerate(segs):
-        prev = [g for g in gen_all if g[1] <= s]
-        turn_start = max(prev[-1][1] if prev else 0, at)
+        c0 = max(c for c in conv_starts if c <= s)
+        if c0 > cur_conv:
+            sc = [np.zeros(NL * NE) for _ in HLS]
+            allc = np.zeros(NL * NE)
+            at = c0
+            cur_conv = c0
+        prev = [g for g in gen_all if c0 <= g[0] and g[1] <= s]
+        turn_start = max(prev[-1][1] if prev else c0, at)
         chunk = np.asarray(ids[at:turn_start])
         sc = [decay_to(x, chunk, d) for x, d in zip(sc, ds)]
         allc += counts(chunk)
         # float32: a looped model's passes add up in one layer's row, and a long conversation's counts pass f16's 65504
         ctx_pre.append(np.stack([sc[0], sc[1], allc]).reshape(3, NL, NE).astype(np.float32))
-        r = np.nonzero(hpos < turn_start)[0] if hid is not None else []
+        r = np.nonzero((hpos >= c0) & (hpos < turn_start))[0] if hid is not None else []
         hid_pre.append(np.asarray(hid[r[-1]]) if hid is not None and len(r) else np.zeros((len(HID_LAYERS), N_EMBD), np.float16))
         tt = toks[turn_start:s]
         turn_emb.append(np.asarray(EMB[tt], dtype=np.float32).mean(0).astype(np.float16) if len(tt) and EMB is not None
@@ -125,7 +147,7 @@ def one(name):
         starts.append(s); lens.append(L)
         ids_out.append(np.asarray(ids[s:s + L]))
         if hid is not None:
-            r = np.nonzero((hpos >= s - 16 * 8) & (hpos < s + L))[0]
+            r = np.nonzero((hpos >= max(c0, s - 16 * 8)) & (hpos < s + L))[0]
             hid_out.append(np.asarray(hid[r])); hid_rel.append(hpos[r] - s); hid_ans.append(np.full(len(r), i))
     assert OUT is not None  # set by main() before the workers start
     os.makedirs(OUT, exist_ok=True)

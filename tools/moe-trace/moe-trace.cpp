@@ -242,6 +242,7 @@ int main(int argc, char ** argv) {
     // --conversation: the messages are traced as one sequence, each message a segment of prompt or generated tokens
     const bool conversation = !params.moe_trace_conversation.empty();
     json segments = json::array();
+    json conv_starts = json::array();
     std::vector<llama_token> tokens;
     if (conversation) {
         std::ifstream fconv(params.moe_trace_conversation);
@@ -328,6 +329,21 @@ int main(int argc, char ** argv) {
                 if (all[k].role == "assistant" && starts[k] > 0) {
                     hid_extra.insert((int) starts[k] - 1);
                     hid_extra.insert((int) starts[k]);
+                }
+            }
+            // packed corpus files (build_corpus.py) record which message index starts each independent conversation
+            if (conv.is_object() && conv.contains("conversations") && conv.at("conversations").is_array()) {
+                const size_t sys_off = params.system_prompt.empty() ? 0 : 1;
+                std::set<size_t> cset;
+                for (const auto & c : conv.at("conversations")) {
+                    const int mi = c.is_object() ? c.value("message", -1) : (c.is_number_integer() ? c.get<int>() : -1);
+                    const size_t k = mi >= 0 ? (size_t) mi + sys_off : starts.size();
+                    if (k < starts.size()) {
+                        cset.insert(starts[k]);
+                    }
+                }
+                for (size_t pos : cset) {
+                    conv_starts.push_back(pos);
                 }
             }
         }
@@ -437,6 +453,9 @@ int main(int argc, char ** argv) {
     if (conversation) {
         meta["conversation"] = params.moe_trace_conversation;
         meta["segments"] = segments;
+        if (!conv_starts.empty()) {
+            meta["conv_starts"] = conv_starts;
+        }
     }
     meta["n_generated"] = n_gen;
     meta["stopped_at_eog"] = eog;
