@@ -497,6 +497,7 @@ int llama_completion(int argc, char ** argv) {
     bool is_antiprompt = false;
     bool input_echo    = true;
     bool display       = true;
+    bool is_prompt_batch = false;
 
     int n_past             = 0;
     int n_remain           = params.n_predict;
@@ -640,6 +641,9 @@ int llama_completion(int argc, char ** argv) {
             }
 
             if (!embd.empty()) {
+                if (is_prompt_batch) {
+                    llama_set_prompt_end(ctx, n_past + (int) embd.size() + std::max(0, (int) embd_inp.size() - n_consumed));
+                }
                 const bool is_last_batch = (n_consumed >= (int) embd_inp.size());
                 const bool save_now = session_do_save && is_last_batch;
                 session_tokens.insert(session_tokens.end(), embd.begin(), embd.end());
@@ -663,6 +667,7 @@ int llama_completion(int argc, char ** argv) {
         embd.clear();
 
         if ((int) embd_inp.size() <= n_consumed && !is_interacting) {
+            is_prompt_batch = false;
 
             const llama_token id = common_sampler_sample(smpl, ctx, -1);
 
@@ -685,6 +690,7 @@ int llama_completion(int argc, char ** argv) {
             LOG_DBG("n_remain: %d\n", n_remain);
         } else {
             // some user input remains from prompt or interaction, forward it to processing
+            is_prompt_batch = (int) embd_inp.size() > n_consumed;
             LOG_DBG("embd_inp.size(): %d, n_consumed: %d\n", (int) embd_inp.size(), n_consumed);
             while ((int) embd_inp.size() > n_consumed) {
                 embd.push_back(embd_inp[n_consumed]);

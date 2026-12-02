@@ -885,7 +885,7 @@ static std::string predictor_file(const scenario_ctx & s, const char * name, con
     return path;
 }
 
-enum predictor_variant { PRED_MAIN, PRED_START, PRED_GAIN, PRED_CAP, PRED_DEVICE };
+enum predictor_variant { PRED_MAIN, PRED_START, PRED_GAIN, PRED_CAP, PRED_DEVICE, PRED_HORIZON };
 
 // --moe-cache-predictor: the file's predictions rank the experts in place of the decayed scores. A model whose first
 // layers have no experts needs a file that names its layers, and refuses one that doesn't; so does a looped model,
@@ -1043,11 +1043,120 @@ static void scn_kit(scenario_ctx & s) {
     std::remove(main.c_str());
 }
 
+// regression tests for predictor edge cases: 1-token prompt tails (prompt_end), speculative rollback/replay accounting,
+// and KV prefix-cache conversation reset vs Turn 2 continuation
+static void scn_predictor_edges(scenario_ctx & s) {
+    const uint32_t n_moe = s.fx.n_moe_layers();
+    const bool named = n_moe < FIX_N_LAYER || s.fx.arch == LLM_ARCH_INKLING2_LOOP;
+    const std::string main = predictor_file(s, "edges", n_moe, false, named);
+
+    llama_context_params cparams = hot_spare_params(s.fx, cache_mib(s.fx));
+    cparams.moe_cache_refill    = 0;
+    cparams.moe_cache_predictor = main.c_str();
+    cparams.n_rs_seq            = 4;
+    {
+        llama_model * model = s.fx.model.get();
+        const uint32_t n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(model));
+        const std::vector<llama_token> tokens = get_tokens(128, n_vocab, FIX_SEED + 7);
+        llama_context_ptr lctx = make_ctx(s.fx, cparams);
+        llama_memory_t mem = llama_get_memory(lctx.get());
+        common_batch batch(lctx.get());
+
+        auto decode_range = [&](llama_pos pos0, int32_t n, bool all_out) {
+            batch.clear();
+            for (int32_t i = 0; i < n; i++) {
+                batch.add(tokens[(size_t) (pos0 + i) % tokens.size()], pos0 + i, 0, all_out || i == n - 1);
+            }
+            if (llama_process(lctx.get(), LLAMA_PROCESS_TYPE_DECODE, batch.get()) != 0) {
+                throw std::runtime_error("failed to decode edge-case batch at pos " + std::to_string(pos0));
+            }
+        };
+
+        auto save_ckpt = [&]() {
+            std::vector<uint8_t> buf(llama_state_seq_get_size_ext(lctx.get(), 0, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY));
+            const size_t n = llama_state_seq_get_data_ext(lctx.get(), buf.data(), buf.size(), 0, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
+            buf.resize(n);
+            return buf;
+        };
+        auto load_ckpt = [&](const std::vector<uint8_t> & buf, llama_pos rm_from) {
+            if (!buf.empty()) {
+                llama_state_seq_set_data_ext(lctx.get(), buf.data(), buf.size(), 0, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
+            }
+            llama_memory_seq_rm(mem, 0, rm_from, -1);
+        };
+
+        // 1. 1-token final prompt ubatch with prompt_end set: must stay prompt, not trigger answer start
+        llama_set_prompt_end(lctx.get(), 25);
+        decode_range(0, 10, false); // shared system prompt prefix [0..9]
+        const std::vector<uint8_t> ckpt_sys = save_ckpt();
+        decode_range(10, 14, false); // [10..23]
+        const std::vector<uint8_t> ckpt_t1_user = save_ckpt(); // SWA Turn-1 user checkpoint at pos 23 (n_past = 24)
+        decode_range(24, 1, true);
+        {
+            const llama_moe_cache_counters c = get_counters(lctx.get());
+            s.check(c.n_start == 0 && c.pred_t_answer == 0 && c.n_conv == 1,
+                "1-token prompt tail stays prompt: n_start=%zu, t_answer=%lld, n_conv=%zu",
+                c.n_start, (long long) c.pred_t_answer, c.n_conv);
+        }
+        // first real generated token at pos 25 starts the answer
+        decode_range(25, 1, true);
+        {
+            const llama_moe_cache_counters c = get_counters(lctx.get());
+            s.check(c.n_start == 1 && c.pred_t_answer == 1,
+                "first gen token starts answer: n_start=%zu, t_answer=%lld", c.n_start, (long long) c.pred_t_answer);
+        }
+
+        // 2. Speculative verify batches with partial acceptance (1, 2, 0 checkpoint replay, 3) + 1 final gen token -> total 8
+        decode_range(26, 4, true); // keep 1 (pos 26)
+        llama_memory_seq_rm(mem, 0, 27, -1);
+        decode_range(27, 4, true); // keep 2 (pos 27, 28)
+        llama_memory_seq_rm(mem, 0, 29, -1);
+        const std::vector<uint8_t> ckpt_28 = save_ckpt();
+        decode_range(29, 4, true); // checkpoint replay: keep 0
+        load_ckpt(ckpt_28, 29);
+        decode_range(29, 4, true); // keep 3 (pos 29, 30, 31)
+        llama_memory_seq_rm(mem, 0, 32, -1);
+        decode_range(32, 1, true); // commits previous 3 + this 1 -> t_answer == 1 + 1 + 2 + 0 + 3 + 1 == 8
+        {
+            const llama_moe_cache_counters c = get_counters(lctx.get());
+            s.check(c.pred_t_answer == 8 && c.n_conv == 1,
+                "speculative rollback/replay counts only accepted tokens: t_answer=%lld (want 8), n_conv=%zu",
+                (long long) c.pred_t_answer, c.n_conv);
+        }
+
+        // 3. Turn 2 continuation with SWA checkpoint replay (rewinds to pos 24 near last_prompt_end=25, prompt_end=49 > last_pos_end=33)
+        //    must NOT reset conversation
+        load_ckpt(ckpt_t1_user, 24);
+        llama_set_prompt_end(lctx.get(), 49);
+        decode_range(24, 25, false);
+        decode_range(49, 1, true);
+        {
+            const llama_moe_cache_counters c = get_counters(lctx.get());
+            s.check(c.n_conv == 1 && c.n_start == 2 && c.pred_t_answer == 1,
+                "turn 2 SWA checkpoint continuation preserves conversation: n_conv=%zu, n_start=%zu, t_answer=%lld",
+                c.n_conv, c.n_start, (long long) c.pred_t_answer);
+        }
+
+        // 4. KV prefix-cache rewind to pos 10 (new conversation sharing the 10-token system prompt) MUST reset
+        load_ckpt(ckpt_sys, 10);
+        llama_set_prompt_end(lctx.get(), 22);
+        decode_range(10, 12, false);
+        decode_range(22, 1, true);
+        {
+            const llama_moe_cache_counters c = get_counters(lctx.get());
+            s.check(c.n_conv == 2 && c.n_start == 3 && c.pred_t_answer == 1,
+                "prefix-cache rewind starts a new conversation: n_conv=%zu, n_start=%zu, t_answer=%lld",
+                c.n_conv, c.n_start, (long long) c.pred_t_answer);
+        }
+    }
+    std::remove(main.c_str());
+}
+
 // the MTP block drafts for the target with the hot spare and resize, as a server with --spec-type draft-mtp: the
 // loop of examples/speculative-simple, but each token is the one of an answer made without cache or drafts, and
 // the row that predicts it is compared with that answer's. The drafts of a random head are nearly all wrong:
 // each one is a rollback of the target's memory (recurrent state included)
-static void scn_mtp(scenario_ctx & s) {
+static void scn_mtp(scenario_ctx & s, const bool with_predictor = false) {
     const int32_t n_prompt = 24, n_gen = 48, n_max = 3;
     llama_model * model = s.fx.model.get();
     const uint32_t n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(model));
@@ -1078,10 +1187,18 @@ static void scn_mtp(scenario_ctx & s) {
         base.n_vocab = n_vocab;
     }
 
+    const uint32_t n_moe = s.fx.n_moe_layers();
+    const bool named = n_moe < FIX_N_LAYER || s.fx.arch == LLM_ARCH_INKLING2_LOOP;
+    const std::string pred_path = with_predictor ? predictor_file(s, "mtp", n_moe, false, named) : "";
+
     llama_context_params cparams = hot_spare_params(s.fx, cache_mib(s.fx));
     cparams.moe_cache_resize = true;
     cparams.moe_cache_batch  = 64;
     cparams.n_rs_seq         = n_max;
+    if (with_predictor) {
+        cparams.moe_cache_refill    = 0;
+        cparams.moe_cache_predictor = pred_path.c_str();
+    }
     llama_context_ptr ctx_tgt = make_ctx(s.fx, cparams);
 
     llama_context_params cparams_dft = s.fx.ctx_params();
@@ -1172,6 +1289,15 @@ static void scn_mtp(scenario_ctx & s) {
     const llama_moe_cache_counters c = get_counters(ctx_tgt.get());
     s.check(cached_layers(c) == (int32_t) s.fx.n_moe_layers() && c.spare_small.hits > 0 && !c.released,
         "the target's hot spare serves next to the draft context: %s, %zu hits", groups_str(c).c_str(), c.spare_small.hits);
+    if (with_predictor) {
+        s.check(c.has_predictor && c.n_pred > 0 && c.pred_t_answer > 0 && c.pred_t_answer <= n_gen,
+            "predictor with MTP rollbacks counts only accepted tokens: %lld of %d (drafted %zu, accepted %zu), %zu predictions",
+            (long long) c.pred_t_answer, n_gen, n_drafted, n_accepted, c.n_pred);
+        spec.reset();
+        ctx_dft.reset();
+        ctx_tgt.reset();
+        std::remove(pred_path.c_str());
+    }
 }
 
 // the environment of the lab's presets (Local Coder's config/env), the slots and sizes scaled to the fixture, and the read-back checks
@@ -1194,7 +1320,8 @@ static const std::vector<scenario> SCENARIOS = {
     { "small-buffers", "banks larger than the device's buffers: the layers split into more groups", 1, false,
         { { "GGML_VK_FORCE_MAX_BUFFER_SIZE", "8388608" }, { "GGML_VK_SUBALLOCATION_BLOCK_SIZE", "8388608" } }, scn_small_buffers },
     { "two-devices",   "layers split between two devices, a cache on each, with resize", 2, false, {}, scn_two_devices },
-    { "mtp",           "drafts of the MTP block verified and rolled back, the target with the hot spare and resize", 1, true, {}, scn_mtp },
+    { "mtp",           "drafts of the MTP block verified and rolled back, the target with the hot spare and resize", 1, true, {},
+        [](scenario_ctx & s) { scn_mtp(s, false); } },
     { "jit",           "--moe-cache-jit: large ubatches upload the experts they select", 1, false,
         { { "LLAMA_MOE_CACHE_JIT_CHECK", "1" } }, scn_jit },
     { "jit-slots-2",   "the same with two jit slots a group", 1, false,
@@ -1209,6 +1336,12 @@ static const std::vector<scenario> SCENARIOS = {
         [](scenario_ctx & s) { scn_predictor(s, PRED_CAP); } },
     { "predictor-device", "--moe-cache-predictor-device: the predictor on the GPU", 1, false, {},
         [](scenario_ctx & s) { scn_predictor(s, PRED_DEVICE); } },
+    { "predictor-horizon","LLAMA_MOE_PREDICTOR_HORIZON=2: selects a single horizon instead of averaging", 1, false,
+        { { "LLAMA_MOE_PREDICTOR_HORIZON", "2" } }, [](scenario_ctx & s) { scn_predictor(s, PRED_HORIZON); } },
+    { "predictor-edges",  "predictor edge cases: 1-token prompt tails, speculative rollback/replay, prefix-cache reset", 1, false, {},
+        scn_predictor_edges },
+    { "predictor-mtp",    "MTP drafts rolled back with --moe-cache-predictor: only accepted tokens count", 1, true, {},
+        [](scenario_ctx & s) { scn_mtp(s, true); } },
     { "graph-cache",   "LLAMA_GRAPH_CACHE=8: a scheduler and graph a small batch length", 1, false, { { "LLAMA_GRAPH_CACHE", "8" } }, scn_graph_cache },
     { "host-sum",      "LLAMA_MOE_HOST_SUM=64: the CPU sums its experts' outputs in the batches that keep the cache", 1, false,
         { { "LLAMA_MOE_HOST_SUM", "64" }, { "LLAMA_MOE_CACHE_JIT_CHECK", "1" } }, scn_jit },
@@ -1226,7 +1359,7 @@ static const std::vector<scenario> SCENARIOS = {
     { "kit",           "the lab's settings together: predictor, jit, resize and every switch of its environment", 1, false,
         ENV_KIT, scn_kit },
     { "kit-mtp",       "the MTP block's drafts with the lab's environment", 1, true,
-        ENV_KIT, scn_mtp },
+        ENV_KIT, [](scenario_ctx & s) { scn_mtp(s, false); } },
 };
 
 static void usage(const char * argv0) {

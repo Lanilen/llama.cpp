@@ -75,10 +75,10 @@ int main(int argc, char ** argv) {
                     max_abs = std::max(max_abs, (double) std::fabs(a[e] - b[e]));
                     max_rel = std::max(max_rel, (double) std::fabs(a[e] - b[e]) / std::max(b[e], 1e-6f));
                 }
-                // the top 164 of each layer: how many both pick
+                // the top S experts of each layer: how many both pick (capped at half of NE so small-NE models aren't trivially 100%)
                 std::vector<int> ia(NE), ib(NE);
                 std::iota(ia.begin(), ia.end(), 0); std::iota(ib.begin(), ib.end(), 0);
-                const int S = std::min(164, NE);
+                const int S = std::max(1, std::min(164, NE / 2));
                 std::partial_sort(ia.begin(), ia.begin() + S, ia.end(), [&](int x, int y) { return a[x] > a[y]; });
                 std::partial_sort(ib.begin(), ib.begin() + S, ib.end(), [&](int x, int y) { return b[x] > b[y]; });
                 std::sort(ia.begin(), ia.begin() + S); std::sort(ib.begin(), ib.begin() + S);
@@ -89,7 +89,8 @@ int main(int argc, char ** argv) {
         }
     }
     fclose(f);
-    printf("%d vectors: largest difference %.3g (relative %.3g), top-164 sets agree on %.2f%% of their experts, %.2f ms per prediction\n",
-        n, max_abs, max_rel, 100.0*agree/n_agree, t_us/n/1000.0);
+    const int S_print = std::max(1, std::min(164, NE / 2));
+    printf("%d vectors: largest difference %.3g (relative %.3g), top-%d sets agree on %.2f%% of their experts, %.2f ms per prediction\n",
+        n, max_abs, max_rel, S_print, 100.0*agree/n_agree, t_us/n/1000.0);
     return max_abs < 1e-3 ? 0 : 2;
 }

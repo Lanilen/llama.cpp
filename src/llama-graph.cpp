@@ -1652,12 +1652,15 @@ void llm_graph_result::set_outputs(const llm_graph_params & params) {
         }
     }
     {
-        // only the newest token's row of the layer input, so a large prompt ubatch keeps none of the rest
+        // only the newest token's row of the layer input for large prompt ubatches; for small ubatches (<= 32 tokens),
+        // keep all rows so speculative verification can select the last accepted token's row after rollback
         const auto & moe_hidden_inp = params.cparams.moe_hidden_inp;
         for (size_t il = 0; il < moe_hidden_inp.size(); ++il) {
             ggml_tensor * t = t_layer_inp[il];
             if (moe_hidden_inp[il] && t != nullptr && ggml_nelements(t) == t->ne[0]*t->ne[1]) {
-                ggml_tensor * row = ggml_cont(ctx_compute.get(), ggml_view_1d(ctx_compute.get(), t, t->ne[0], (t->ne[1] - 1)*t->nb[1]));
+                ggml_tensor * row = t->ne[1] > 1 && t->ne[1] <= 32
+                    ? ggml_cont(ctx_compute.get(), t)
+                    : ggml_cont(ctx_compute.get(), ggml_view_1d(ctx_compute.get(), t, t->ne[0], (t->ne[1] - 1)*t->nb[1]));
                 ggml_set_name(row, "moe_hidden");
                 ggml_set_output(row);
                 ggml_build_forward_expand(gf, row);

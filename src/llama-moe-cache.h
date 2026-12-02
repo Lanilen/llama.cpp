@@ -116,6 +116,8 @@ struct llama_moe_cache_counters {
     bool    has_start     = false;
     size_t  n_pred        = 0; // predictions
     std::vector<float> pred_sum;    // [n_layer] the last prediction's expected selections of each layer (0: no prediction)
+    int64_t pred_t_answer = 0; // accepted tokens counted in the current answer
+    size_t  n_conv        = 0; // conversations started (start_conversation calls)
     size_t  n_start       = 0; // answers' starts ranked by a prediction
     size_t  n_start_all   = 0; // the swaps the predictions asked for at them
     size_t  n_start_made  = 0; // the ones made there (--moe-cache-predictor-answer-cap, -answer-gain)
@@ -171,7 +173,8 @@ public:
 
     // hot spare mode with a predictor, before a ubatch is computed (pos0 and gen as for update): with a start
     // predictor, a turn's first prompt ubatch uploads the experts it predicts from the turn's text while it computes
-    void before_ubatch(const llama_token * tokens, int64_t n_tokens, int64_t pos0 = -1, int gen = -1);
+    // contiguous: true when all tokens belong to one sequence at consecutive positions [pos0, pos0 + n_tokens)
+    void before_ubatch(const llama_token * tokens, int64_t n_tokens, int64_t pos0 = -1, int gen = -1, bool contiguous = true);
 
     // the end of the prompt being read (its last position + 1): with resize, the start predictor skips a prompt whose
     // later batches release the cache

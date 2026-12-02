@@ -2350,8 +2350,12 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         n_out += ubatch.output[i] != 0;
     }
     const int64_t moe_pos0 = ubatch.pos ? ubatch.pos[0] : -1;
+    bool moe_contig = ubatch.pos != nullptr && ubatch.n_tokens > 0 && ubatch.n_seqs_unq <= 1;
+    for (uint32_t i = 1; moe_contig && i < ubatch.n_tokens; ++i) {
+        moe_contig = ubatch.pos[i] == ubatch.pos[0] + (llama_pos) i;
+    }
     if (moe_cache) {
-        moe_cache->before_ubatch(ubatch.token, ubatch.n_tokens, moe_pos0, n_out == ubatch.n_tokens ? 1 : 0);
+        moe_cache->before_ubatch(ubatch.token, ubatch.n_tokens, moe_pos0, n_out == ubatch.n_tokens ? 1 : 0, moe_contig);
     }
 
     dt.lap(decode_timing::BEFORE);
