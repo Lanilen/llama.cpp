@@ -45,10 +45,10 @@ ap.add_argument("--source-input", action="store_true", help="also the answer's s
 ap.add_argument("--layer-weight", choices=("runs", "equal"), default="runs", help="the loss's weight of each layer: the "
                 "layers that run its experts (a looped layer's passes, else 1), or 1 for all (before 11-22)")
 ap.add_argument("--no-align-hidden", action="store_true", help="keep probes at fixed p instead of snapping p > 0 to hpos + 1 (lag 1)")
-ap.add_argument("--no-horizon-mask", action="store_true", help="do not mask horizon H loss to samples with remaining tokens >= H")
+ap.add_argument("--horizon-mask", action="store_true", help="mask long horizon (H > 128) loss to samples with remaining tokens >= H (opt-in; unmasked wins on replay)")
 ap.add_argument("--target-decay", type=float, default=0.0, help="exponential half-life (tokens) for training target counts (0 = flat window [t, t+H))")
-ap.add_argument("--answer-weight", choices=("none", "inv_sqrt", "inv"), default="inv_sqrt", help="per-sample balancing across answer lengths")
-ap.add_argument("--val-frac", type=float, default=0.1, help="fraction of training traces held out for per-epoch validation and best-epoch selection (0 = off)")
+ap.add_argument("--answer-weight", choices=("none", "inv_sqrt", "inv"), default="none", help="per-sample balancing across answer lengths")
+ap.add_argument("--val-frac", type=float, default=0.0, help="fraction of training traces held out for per-epoch validation and best-epoch selection (0 = off)")
 ap.add_argument("--every", type=int, default=16, help="prediction cadence (tokens) stored in checkpoint metadata")
 ap.add_argument("--sim", default="", help="swap budgets per token for replays of the held-out answers, e.g. 1.7,8.4")
 args = ap.parse_args()
@@ -328,8 +328,8 @@ if __name__ == "__main__":
         lens_tr = TR["lens"].cpu().numpy()
         for H in HS:
             n_full = int(((lens_tr[S_tr[:, 0]] - S_tr[:, 1]) >= H).sum()) if len(S_tr) else 0
-            # mask long horizons (H > 128, e.g. 512) to full-length targets while keeping short answers (32..127) for H <= 128
-            use_hmask[H] = (not args.no_horizon_mask) and (H > 128) and (n_full >= max(args.batch, 16))
+            # opt-in masking of long horizons (H > 128) to full-length targets (off by default: unmasked wins on replay)
+            use_hmask[H] = args.horizon_mask and (H > 128) and (n_full >= max(args.batch, 16))
         if len(S_tr) and all(use_hmask[H] for H in HS):
             # drop samples too short for every masked horizon so no minibatch is empty
             S_tr = S_tr[(lens_tr[S_tr[:, 0]] - S_tr[:, 1]) >= min(HS)]

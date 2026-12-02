@@ -25,9 +25,9 @@ ap.add_argument("--no-text", action="store_true")
 ap.add_argument("--no-hidden", action="store_true")
 ap.add_argument("--save", default="")
 ap.add_argument("--horizons", default="", help="horizons to train (default: the end-of-prompt checkpoint's horizons)")
-ap.add_argument("--no-horizon-mask", action="store_true", help="do not mask horizon H loss to answers of length >= H")
+ap.add_argument("--horizon-mask", action="store_true", help="mask long horizon (H > 128) loss to answers of length >= H (opt-in)")
 ap.add_argument("--target-decay", type=float, default=0.0, help="exponential half-life (tokens) for training target counts (0 = flat)")
-ap.add_argument("--val-frac", type=float, default=0.1, help="fraction of training traces held out for best-epoch selection (0 = off)")
+ap.add_argument("--val-frac", type=float, default=0.0, help="fraction of training traces held out for best-epoch selection (0 = off)")
 ap.add_argument("--layer-weight", choices=("runs", "equal"), default="runs", help="as train.py's")
 args = ap.parse_args()
 ck = torch.load(args.end, map_location="cpu")
@@ -93,7 +93,7 @@ model = Pre(d_in).to(dev)
 opt = torch.optim.AdamW(model.parameters(), lr=1e-3, weight_decay=1e-4)
 a_tr = np.array([a for a in range(len(TR["lens"])) if int(TR["lens"][a]) >= 32])
 lens_tr = TR["lens"].cpu().numpy()
-use_hmask = {H: (not args.no_horizon_mask) and (H > 128) and int((lens_tr[a_tr] >= H).sum()) >= 32 for H in HS}
+use_hmask = {H: args.horizon_mask and (H > 128) and int((lens_tr[a_tr] >= H).sum()) >= 32 for H in HS}
 if len(a_tr) and all(use_hmask[H] for H in HS):
     a_tr = a_tr[lens_tr[a_tr] >= min(HS)]
 a_va = np.array([a for a in range(len(VA["lens"])) if int(VA["lens"][a]) >= 32]) if VA is not None else np.zeros(0, dtype=np.int64)
