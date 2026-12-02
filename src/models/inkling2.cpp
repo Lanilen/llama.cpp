@@ -439,16 +439,16 @@ ggml_tensor * llama_model_inkling2::graph::build_layer(int il, int ip, ggml_tens
 
         // project r on the bias table first: flash attention gathers it by distance (src[6], src[7]), or the graph does
         // where the device declines that (only the gathered bias is n_kv x n_tokens x n_head)
-        ggml_tensor * table = ggml_mul_mat(ctx0, rel_bias_padded(layer.attn_rel_bias), Rcur);
+        ggml_tensor * bias = ggml_mul_mat(ctx0, rel_bias_padded(layer.attn_rel_bias), Rcur);
 
         // the sink logit t is per query: exp(s - t)/(1 + sum(exp(s - t))) = exp(s)/(exp(t) + sum(exp(s))), with a zero sink
-        table = ggml_sub(ctx0, table, ggml_reshape_3d(ctx0, sinks, 1, n_head, n_tokens));
+        bias = ggml_sub(ctx0, bias, ggml_reshape_3d(ctx0, sinks, 1, n_head, n_tokens));
 
         sinks = zero_sinks(n_head);
 
         cur = build_attn(inp,
                 nullptr, nullptr,
-                Qcur, Kcur, Vcur, table, sinks, 1.0f/sqrtf(n_embd_head), il);
+                Qcur, Kcur, Vcur, bias, sinks, 1.0f/sqrtf(n_embd_head), il);
 
         cur = ggml_mul(ctx0, cur, ggml_sigmoid(ctx0, build_lora_mm(layer.wqkv_gate, inputs[0])));
         cur = convolve(build_lora_mm(layer.wo, cur), layer.attn_post_conv, nullptr, state, history, recr, 2*n_embd_k_gqa);
