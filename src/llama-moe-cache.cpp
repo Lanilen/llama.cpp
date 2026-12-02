@@ -308,12 +308,23 @@ struct llama_moe_cache_rec {
     std::vector<uint32_t> count;   // [n_expert] selections
     std::vector<float>    half_lives; // with a predictor: the half-lives (tokens) of its decayed count maps
     std::vector<float>    decayed; // [half-lives][n_expert] the selections weighted by 0.5^(age/half-life), the newest token has age 0
+    int64_t               n_tokens = 0; // max tokens recorded for this layer in the current ubatch
+    bool                  save_ids = false; // for small speculative verify batches: buffer raw picks until accepted count is known
+    int32_t               n_used   = 0;
+    std::vector<int32_t>  ids;          // concatenated [n_used * pass_tokens[p]] per pass
+    std::vector<int64_t>  pass_tokens;  // tokens recorded in each pass of this ubatch
 };
 
 // counts the selected experts ids [n_used, n_tokens] (contiguous) of a ubatch into a layer's record
 static void llama_moe_cache_count(llama_moe_cache_rec & rec, const int32_t * ids, int64_t n_used, int64_t n_tokens) {
+    rec.n_tokens = std::max(rec.n_tokens, n_tokens);
+    if (rec.save_ids && n_used > 0 && n_tokens > 0) {
+        rec.n_used = (int32_t) n_used;
+        rec.pass_tokens.push_back(n_tokens);
+        rec.ids.insert(rec.ids.end(), ids, ids + n_used*n_tokens);
+    }
     auto & count = rec.count;
-    const size_t n_hl = rec.half_lives.size();
+    const size_t n_hl = rec.save_ids ? 0 : rec.half_lives.size();
     float w[8];
     GGML_ASSERT(n_hl <= 8);
     for (int64_t i1 = 0; i1 < n_tokens; ++i1) {
@@ -330,6 +341,65 @@ static void llama_moe_cache_count(llama_moe_cache_rec & rec, const int32_t * ids
             }
         }
     }
+}
+
+static std::vector<float> llama_moe_parse_horizon_weights(const std::vector<int32_t> & horizons, const char * env) {
+    const size_t nhz = horizons.size();
+    std::vector<float> w(nhz, nhz > 0 ? 1.0f/(float) nhz : 0.0f);
+    if (nhz <= 1 || env == nullptr || *env == '\0') {
+        return w;
+    }
+    const std::string s(env);
+    if (s == "mix" || s == "avg") {
+        return w;
+    }
+    if (s == "first" || s == "short") {
+        w.assign(nhz, 0.0f);
+        w[0] = 1.0f;
+        return w;
+    }
+    if (s == "last" || s == "long") {
+        w.assign(nhz, 0.0f);
+        w[nhz - 1] = 1.0f;
+        return w;
+    }
+    if (s.find(',') != std::string::npos) {
+        std::vector<float> parsed;
+        size_t pos = 0;
+        float sum = 0.0f;
+        while (pos <= s.size()) {
+            const size_t comma = s.find(',', pos);
+            const std::string tok = comma == std::string::npos ? s.substr(pos) : s.substr(pos, comma - pos);
+            const float v = std::max(0.0f, (float) atof(tok.c_str()));
+            parsed.push_back(v);
+            sum += v;
+            if (comma == std::string::npos) {
+                break;
+            }
+            pos = comma + 1;
+        }
+        if (parsed.size() == nhz && sum > 0.0f) {
+            for (float & v : parsed) {
+                v /= sum;
+            }
+            return parsed;
+        }
+        LLAMA_LOG_WARN("%s: ignoring invalid LLAMA_MOE_PREDICTOR_HORIZON='%s' (expected %zu non-negative weights)\n", __func__, env, nhz);
+        return w;
+    }
+    char * end = nullptr;
+    const long h_val = strtol(s.c_str(), &end, 10);
+    if (end != s.c_str() && *end == '\0') {
+        for (size_t i = 0; i < nhz; ++i) {
+            if (horizons[i] == (int32_t) h_val) {
+                w.assign(nhz, 0.0f);
+                w[i] = 1.0f;
+                return w;
+            }
+        }
+    }
+    LLAMA_LOG_WARN("%s: ignoring unknown LLAMA_MOE_PREDICTOR_HORIZON='%s' (using equal mix)\n", __func__, env);
+    return w;
 }
 
 // hot spare mode: copies the selected experts ids [n_expert_used, n_tokens] and counts them, userdata is the llama_moe_cache_rec of the layer
@@ -752,15 +822,38 @@ struct llama_moe_cache::impl {
     std::unique_ptr<llama_moe_predictor> predictor;
     std::vector<int32_t> hidden_layers;             // the layers whose input it reads
     std::vector<std::vector<float>> hidden;         // [hidden layers][n_embd] at the newest token, see set_hidden
+    std::vector<std::vector<float>> hidden_batch;   // [hidden layers][n_rows * n_embd] for small ubatches (<= 32 tokens)
     std::vector<std::vector<float>> hidden_prompt;  // the same at the last prompt ubatch
-    bool    have_prompt_hidden = false;
-    bool    pred_valid = false;  // l.pred holds a prediction
-    bool    pred_start = false;  // an answer started with a prediction: the next refresh installs it in full
-    bool    in_answer  = false;  // the last ubatch was generation
-    int64_t t_answer   = 0;      // tokens of the current answer
-    int64_t next_pred  = 0;      // t_answer of the next prediction
-    size_t  n_pred     = 0;
-    int64_t t_pred_us  = 0;
+    std::vector<std::vector<float>> hidden_accepted;// [hidden layers][n_embd] at the last accepted speculative token
+    bool    have_prompt_hidden   = false;
+    bool    have_accepted_hidden = false;
+    bool    pred_valid    = false;  // l.pred holds a prediction
+    bool    pred_start    = false;  // an answer started with a prediction: the next refresh installs it in full
+    bool    pred_restored = false;  // restore_impl() already predicted and uploaded for the upcoming answer start
+    bool    in_answer     = false;  // the last ubatch was generation
+    bool    defer_ubatch  = false;  // current ubatch is a multi-token speculative verify batch buffered until accepted count is known
+    bool    conv_started_this_ubatch = false; // before_ubatch() already called start_conversation() for this ubatch
+    int64_t t_answer      = 0;      // accepted tokens of the current answer
+    int64_t next_pred     = 0;      // t_answer of the next prediction
+    int64_t last_pos_end  = 0;      // highest committed position + 1 in the current conversation
+    int64_t last_prompt_end = 0;    // highest committed prompt position + 1 in the current conversation
+    size_t  n_conv        = 0;      // number of conversations started (start_conversation calls)
+    size_t  n_pred        = 0;
+    int64_t t_pred_us     = 0;
+    std::vector<float> horizon_weights; // [n_horizons] normalized weights from LLAMA_MOE_PREDICTOR_HORIZON
+    struct pending_gen_state {
+        bool    active   = false;
+        int64_t pos0     = -1;
+        int64_t n_tokens = 0;
+        struct layer_picks {
+            int32_t              n_used = 0;
+            std::vector<int32_t> ids;
+            std::vector<int64_t> pass_tokens;
+        };
+        std::vector<layer_picks>        layers;
+        std::vector<std::vector<float>> hidden; // [hidden_layers.size()][n_tokens * n_embd]
+    };
+    pending_gen_state pending_gen;
     std::vector<std::vector<float>> pred_in;        // contiguous count maps for the predictor
     std::vector<std::vector<float>> pred_out;
 
@@ -911,7 +1004,18 @@ struct llama_moe_cache::impl {
                 }
                 hidden_layers = predictor->hidden_layers();
                 hidden.assign(hidden_layers.size(), std::vector<float>(model.hparams.n_embd, 0.0f));
+                hidden_batch.resize(hidden_layers.size());
                 hidden_prompt = hidden;
+                hidden_accepted = hidden;
+                const char * env_hz = getenv("LLAMA_MOE_PREDICTOR_HORIZON");
+                horizon_weights = llama_moe_parse_horizon_weights(predictor->horizons(), env_hz);
+                if (env_hz != nullptr && *env_hz != '\0' && predictor->horizons().size() > 1) {
+                    std::string ws;
+                    for (size_t i = 0; i < horizon_weights.size(); ++i) {
+                        ws += format("%s%d:%.3g", i ? ", " : "", predictor->horizons()[i], (double) horizon_weights[i]);
+                    }
+                    LLAMA_LOG_INFO("%s: MoE predictor horizon weights: %s\n", __func__, ws.c_str());
+                }
                 if (params.answer_cap >= 0) {
                     answer_cap = (size_t) params.answer_cap;
                 } else if (const char * env = getenv("LLAMA_MOE_PREDICTOR_ANSWER_CAP")) {
@@ -1049,7 +1153,10 @@ struct llama_moe_cache::impl {
                 predictor_start.reset();
                 hidden_layers.clear();
                 hidden.clear();
+                hidden_batch.clear();
                 hidden_prompt.clear();
+                hidden_accepted.clear();
+                horizon_weights.clear();
             }
         }
 
@@ -1819,7 +1926,7 @@ struct llama_moe_cache::impl {
         finish_submits();
 
         if (predictor) {
-            update_predictor(n_tokens, pos0, gen != 0);
+            update_predictor(n_tokens, pos0, classify_gen(n_tokens, pos0, gen));
         }
 
         const float decay = half_life > 0.0f ? powf(0.5f, (float) n_tokens/half_life) : 1.0f;
@@ -2079,25 +2186,40 @@ struct llama_moe_cache::impl {
     // is in device memory, predicts from the counts and the turn's text, and the predicted experts upload while the
     // prompt computes: the copies are submitted now behind gates the installer thread opens as it fills each chunk
     // of the staging memory (each chunk waits for the uploads that last read its half)
-    void before_ubatch(const llama_token * tokens, int64_t n_tokens, int64_t pos0, int gen) {
+    void before_ubatch(const llama_token * tokens, int64_t n_tokens, int64_t pos0, int gen, bool contiguous = true) {
         n_ubatch++;
         if (mode != LLAMA_MOE_CACHE_MODE_HOT_SPARE || !predictor || n_tokens <= 0) {
             return;
         }
-        if (gen < 0) {
-            gen = n_tokens <= 4;
-        }
-        if (pos0 == 0) {
+        const bool is_gen = classify_gen(n_tokens, pos0, gen);
+        conv_started_this_ubatch = false;
+        if (is_new_conversation(pos0, is_gen)) {
             start_conversation();
+            conv_started_this_ubatch = true;
+        } else if (pending_gen.active) {
+            commit_pending_gen(pos0);
         }
-        if (gen || turn_seen) {
+        // for a small contiguous generation/verify batch (> 1 token), buffer per-token expert picks until the next
+        // ubatch's pos0 reveals how many draft tokens were accepted
+        defer_ubatch = is_gen && contiguous && n_tokens > 1 && n_tokens <= max_batch && pos0 >= 0;
+        for (layer & l : layers) {
+            if (l.ig < 0) {
+                continue;
+            }
+            l.rec.n_tokens = 0;
+            l.rec.save_ids = defer_ubatch;
+            l.rec.n_used   = 0;
+            l.rec.ids.clear();
+            l.rec.pass_tokens.clear();
+        }
+        if (is_gen || turn_seen) {
             return;
         }
         if (in_answer) {
             end_answer();
         }
         turn_seen = true;
-        if (!predictor_start || released || tokens == nullptr || start_swaps == 0 || tok_embd == nullptr) {
+        if (!predictor_start || released || tokens == nullptr || start_swaps == 0 || tok_embd == nullptr || (n_tokens <= 1 && prompt_end == 0)) {
             return;
         }
         // with resize, a prompt whose later batches are large releases the cache before its answer, and the restore
@@ -2498,6 +2620,8 @@ struct llama_moe_cache::impl {
         const bool predicted = hot_pending.empty() && predictor && have_prompt_hidden && predict(0, hidden_prompt);
         if (predicted) {
             set_predicted_experts();
+            pred_restored = true;
+            rebalance     = false;
         }
 
         if (!hot_pending.empty()) {
@@ -2553,20 +2677,139 @@ struct llama_moe_cache::impl {
         spare_restore.t_sync_us += ggml_time_us() - t_sync_start_us;
     }
 
+    bool classify_gen(int64_t n_tokens, int64_t pos0, int gen) const {
+        bool is_gen = gen < 0 ? (n_tokens <= 4) : (gen != 0);
+        if (is_gen && pos0 >= 0) {
+            // a 1-token prompt ubatch (e.g. a 1-token prompt or n_prompt % n_ubatch == 1) outputs all its tokens;
+            // prompt_end (from llama_set_prompt_end) and pos0 == 0 disambiguate it from generation
+            if (prompt_end > 0 && pos0 + n_tokens <= prompt_end) {
+                is_gen = false;
+            } else if (pos0 == 0 && !in_answer) {
+                is_gen = false;
+            }
+        }
+        return is_gen;
+    }
+
+    bool is_new_conversation(int64_t pos0, bool is_gen) const {
+        if (pos0 < 0) {
+            return false;
+        }
+        if (pos0 == 0) {
+            return true;
+        }
+        if (!is_gen) {
+            // KV prefix caching starts a new conversation at pos0 > 0 (after a shared system prompt), rewinding before
+            // the previous turn's prompt end; SWA context checkpoints on Turn 2 rewind to near last_prompt_end with
+            // prompt_end > last_pos_end, so preserve conversation state across those replays
+            if (last_prompt_end > 0 && pos0 + 8 < last_prompt_end) {
+                return true;
+            }
+            if (last_pos_end > 0 && pos0 + 16 < last_pos_end && (prompt_end <= 0 || prompt_end <= last_pos_end)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    // commit only the accepted prefix [0, n_keep) of a buffered speculative verify batch into the predictor maps
+    void commit_pending_gen(int64_t next_pos0) {
+        if (!pending_gen.active) {
+            return;
+        }
+        const int64_t n_keep = next_pos0 >= 0
+            ? std::clamp<int64_t>(next_pos0 - pending_gen.pos0, 0, pending_gen.n_tokens)
+            : pending_gen.n_tokens;
+        if (n_keep > 0) {
+            using P = llama_moe_predictor;
+            float dec[std::size(LLAMA_MOE_PRED_HALF_LIFE)];
+            for (size_t k = 0; k < std::size(LLAMA_MOE_PRED_HALF_LIFE); ++k) {
+                dec[k] = powf(0.5f, (float) n_keep/LLAMA_MOE_PRED_HALF_LIFE[k]);
+            }
+            std::vector<float> tok_w(std::size(LLAMA_MOE_PRED_HALF_LIFE)*(size_t) n_keep);
+            for (size_t k = 0; k < std::size(LLAMA_MOE_PRED_HALF_LIFE); ++k) {
+                for (int64_t i1 = 0; i1 < n_keep; ++i1) {
+                    tok_w[k*(size_t) n_keep + (size_t) i1] = powf(0.5f, (float) (n_keep - 1 - i1)/LLAMA_MOE_PRED_HALF_LIFE[k]);
+                }
+            }
+            for (size_t il = 0; il < layers.size(); ++il) {
+                layer & l = layers[il];
+                if (l.ig < 0 || il >= pending_gen.layers.size()) {
+                    continue;
+                }
+                const auto & lp = pending_gen.layers[il];
+                if (lp.pass_tokens.empty() || lp.n_used <= 0) {
+                    continue;
+                }
+                const size_t n_expert = l.rec.count.size();
+                for (size_t k = 0; k < std::size(LLAMA_MOE_PRED_DECAYED); ++k) {
+                    const P::map_kind m = LLAMA_MOE_PRED_DECAYED[k];
+                    for (size_t e = 0; e < n_expert; ++e) {
+                        l.pmap[m][e] *= dec[k];
+                    }
+                }
+                size_t off = 0;
+                for (int64_t pt : lp.pass_tokens) {
+                    const int64_t n_use = std::min(n_keep, pt);
+                    for (int64_t i1 = 0; i1 < n_use; ++i1) {
+                        for (int32_t i0 = 0; i0 < lp.n_used; ++i0) {
+                            const int32_t id = lp.ids[off + (size_t) i1*(size_t) lp.n_used + (size_t) i0];
+                            if (id >= 0 && id < (int32_t) n_expert) {
+                                l.pmap[P::MAP_ANSWER][id] += 1.0f;
+                                for (size_t k = 0; k < std::size(LLAMA_MOE_PRED_DECAYED); ++k) {
+                                    const P::map_kind m = LLAMA_MOE_PRED_DECAYED[k];
+                                    l.pmap[m][id] += tok_w[k*(size_t) n_keep + (size_t) i1];
+                                }
+                            }
+                        }
+                    }
+                    off += (size_t) pt*(size_t) lp.n_used;
+                }
+            }
+            if (pending_gen.hidden.size() == hidden_layers.size()) {
+                hidden_accepted.resize(hidden_layers.size());
+                bool all_ok = true;
+                for (size_t i = 0; i < hidden_layers.size(); ++i) {
+                    const size_t dim = hidden[i].size();
+                    const size_t row_off = (size_t) (n_keep - 1)*dim;
+                    if (dim > 0 && row_off + dim <= pending_gen.hidden[i].size()) {
+                        hidden_accepted[i].assign(pending_gen.hidden[i].begin() + row_off,
+                                                  pending_gen.hidden[i].begin() + row_off + dim);
+                    } else {
+                        all_ok = false;
+                    }
+                }
+                have_accepted_hidden = all_ok;
+            }
+            t_answer += n_keep;
+            last_pos_end = std::max(last_pos_end, pending_gen.pos0 + n_keep);
+        }
+        pending_gen.active = false;
+    }
+
     // hot spare mode with a predictor: its count maps after a ubatch, the answers' starts and ends, its predictions
     void update_predictor(int64_t n_tokens, int64_t pos0, bool gen) {
         using P = llama_moe_predictor;
-        if (pos0 == 0 && !(predictor_start && turn_seen)) {
-            start_conversation(); // (before_ubatch did it already with a start predictor)
+        if (!conv_started_this_ubatch && is_new_conversation(pos0, gen)) {
+            start_conversation();
+        }
+        conv_started_this_ubatch = false;
+        if (pending_gen.active) {
+            commit_pending_gen(pos0);
         }
         if (gen && !in_answer) {
             // an answer starts: predict from the context's maps and the input of the prompt's last token; after a
             // text start, only the best of the prediction's swaps are made (and without one, with
             // --moe-cache-predictor-answer-cap)
-            in_answer = true;
-            t_answer  = 0;
-            next_pred = predictor->every();
-            if (have_prompt_hidden && predict(0, hidden_prompt)) {
+            in_answer  = true;
+            t_answer   = 0;
+            next_pred  = predictor->every();
+            prompt_end = 0;
+            if (pred_restored) {
+                // restore_impl() already ran predict(0, hidden_prompt) and installed the predicted set
+                pred_restored = false;
+                n_start++;
+            } else if (have_prompt_hidden && predict(0, hidden_prompt)) {
                 pred_start = true;
                 full_cap   = text_started ? topup_swaps : answer_cap > 0 ? answer_cap : SIZE_MAX;
             }
@@ -2576,21 +2819,71 @@ struct llama_moe_cache::impl {
             end_answer();
         }
 
-        // the maps of the answer only count and decay over its tokens
-        float dec[std::size(LLAMA_MOE_PRED_HALF_LIFE)];
+        const bool defer = defer_ubatch && gen;
+        defer_ubatch = false;
+        if (defer) {
+            // buffer this multi-token speculative verify batch until the next ubatch's pos0 reveals n_keep
+            pending_gen.active   = true;
+            pending_gen.pos0     = pos0;
+            pending_gen.n_tokens = n_tokens;
+            pending_gen.layers.resize(layers.size());
+            for (size_t il = 0; il < layers.size(); ++il) {
+                layer & l = layers[il];
+                if (l.ig < 0) {
+                    continue;
+                }
+                auto & lp = pending_gen.layers[il];
+                lp.n_used = l.rec.n_used;
+                lp.ids.swap(l.rec.ids);
+                lp.pass_tokens.swap(l.rec.pass_tokens);
+                l.rec.ids.clear();
+                l.rec.pass_tokens.clear();
+                l.rec.n_used   = 0;
+                l.rec.n_tokens = 0;
+                l.rec.save_ids = false;
+                std::fill(l.rec.decayed.begin(), l.rec.decayed.end(), 0.0f);
+            }
+            pending_gen.hidden = hidden_batch;
+            if (t_answer >= next_pred && have_accepted_hidden) {
+                predict(t_answer, hidden_accepted);
+                while (next_pred <= t_answer) {
+                    next_pred += predictor->every();
+                }
+            }
+            return;
+        }
+
+        // the maps of the answer only count and decay over its tokens; each layer decays by the tokens it actually
+        // recorded (so layers pruned on intermediate prompt ubatches are not decayed without observations)
+        float dec_all[std::size(LLAMA_MOE_PRED_HALF_LIFE)];
         for (size_t k = 0; k < std::size(LLAMA_MOE_PRED_HALF_LIFE); ++k) {
-            dec[k] = powf(0.5f, (float) n_tokens/LLAMA_MOE_PRED_HALF_LIFE[k]);
+            dec_all[k] = powf(0.5f, (float) n_tokens/LLAMA_MOE_PRED_HALF_LIFE[k]);
         }
         for (layer & l : layers) {
             if (l.ig < 0) {
                 continue;
             }
+            const int64_t l_tok = l.rec.n_tokens;
+            l.rec.n_tokens = 0;
+            l.rec.save_ids = false;
+            l.rec.ids.clear();
+            l.rec.pass_tokens.clear();
             const size_t n_expert = l.rec.count.size();
-            for (size_t k = 0; k < std::size(LLAMA_MOE_PRED_DECAYED); ++k) {
-                const P::map_kind m = LLAMA_MOE_PRED_DECAYED[k];
-                if (gen || m == P::MAP_LIVE64 || m == P::MAP_CTX512) {
-                    for (size_t e = 0; e < n_expert; ++e) {
-                        l.pmap[m][e] = l.pmap[m][e]*dec[k] + l.rec.decayed[k*n_expert + e];
+            if (l_tok > 0) {
+                float dec_l[std::size(LLAMA_MOE_PRED_HALF_LIFE)];
+                const float * dec = dec_all;
+                if (l_tok != n_tokens) {
+                    for (size_t k = 0; k < std::size(LLAMA_MOE_PRED_HALF_LIFE); ++k) {
+                        dec_l[k] = powf(0.5f, (float) l_tok/LLAMA_MOE_PRED_HALF_LIFE[k]);
+                    }
+                    dec = dec_l;
+                }
+                for (size_t k = 0; k < std::size(LLAMA_MOE_PRED_DECAYED); ++k) {
+                    const P::map_kind m = LLAMA_MOE_PRED_DECAYED[k];
+                    if (gen || m == P::MAP_LIVE64 || m == P::MAP_CTX512) {
+                        for (size_t e = 0; e < n_expert; ++e) {
+                            l.pmap[m][e] = l.pmap[m][e]*dec[k] + l.rec.decayed[k*n_expert + e];
+                        }
                     }
                 }
             }
@@ -2606,9 +2899,16 @@ struct llama_moe_cache::impl {
             }
         }
 
+        if (pos0 >= 0) {
+            last_pos_end = std::max(last_pos_end, pos0 + n_tokens);
+        }
         if (!gen) {
             hidden_prompt = hidden;
             have_prompt_hidden = true;
+            pred_restored = false;
+            if (pos0 >= 0) {
+                last_prompt_end = std::max(last_prompt_end, pos0 + n_tokens);
+            }
         } else {
             t_answer += n_tokens;
             if (t_answer >= next_pred) {
@@ -2629,8 +2929,14 @@ struct llama_moe_cache::impl {
         }
         in_answer = false;
         have_prompt_hidden = false;
+        have_accepted_hidden = false;
+        pred_restored = false;
+        pending_gen.active = false;
         turn_seen = false;
         text_started = false;
+        last_pos_end = 0;
+        last_prompt_end = 0;
+        n_conv++;
     }
 
     // hot spare mode with a predictor: the answer ended, it is now the previous answer and part of the context, and a
@@ -2652,8 +2958,8 @@ struct llama_moe_cache::impl {
         in_answer = false;
     }
 
-    // hot spare mode with a predictor: rank the experts by their expected selections over its first horizon (the
-    // horizons' predictions averaged), true if it ran
+    // hot spare mode with a predictor: rank the experts by their expected selections over its first horizon (weighted
+    // across horizons according to LLAMA_MOE_PREDICTOR_HORIZON, equal average by default), true if it ran
     bool predict(int64_t t, const std::vector<std::vector<float>> & hid) {
         return predict_with(*predictor, t, hid, nullptr);
     }
@@ -2693,7 +2999,9 @@ struct llama_moe_cache::impl {
             LLAMA_LOG_WARN("%s: the MoE predictor failed\n", __func__);
             return false;
         }
-        const float scale = (float) n_expert_used*pr.horizons()[0]/pred_out.size();
+        const bool use_hw = &pr == predictor.get() && horizon_weights.size() == pred_out.size();
+        const float scale = (float) n_expert_used*pr.horizons()[0];
+        const float eq_w  = 1.0f/(float) pred_out.size();
         for (size_t ip = 0; ip < n_layer; ++ip) {
             layer & l = layers[pl[ip]];
             if (l.ig < 0) {
@@ -2705,8 +3013,11 @@ struct llama_moe_cache::impl {
             const float runs = (float) std::max<ptrdiff_t>(1, std::count(alias.begin(), alias.end(), pl[ip]));
             for (size_t e = 0; e < l.pred.size(); ++e) {
                 float sum = 0.0f;
-                for (const auto & o : pred_out) {
-                    sum += o[ip*n_expert + e];
+                for (size_t h = 0; h < pred_out.size(); ++h) {
+                    const float w = use_hw ? horizon_weights[h] : eq_w;
+                    if (w != 0.0f) {
+                        sum += w*pred_out[h][ip*n_expert + e];
+                    }
                 }
                 l.pred[e] = runs*scale*sum;
             }
@@ -3651,8 +3962,8 @@ void llama_moe_cache::set_prompt_end(llama_pos end) {
     pimpl->prompt_end = end;
 }
 
-void llama_moe_cache::before_ubatch(const llama_token * tokens, int64_t n_tokens, int64_t pos0, int gen) {
-    pimpl->before_ubatch(tokens, n_tokens, pos0, gen);
+void llama_moe_cache::before_ubatch(const llama_token * tokens, int64_t n_tokens, int64_t pos0, int gen, bool contiguous) {
+    pimpl->before_ubatch(tokens, n_tokens, pos0, gen, contiguous);
 }
 
 const std::vector<int32_t> & llama_moe_cache::predictor_layers() const {
@@ -3663,7 +3974,14 @@ void llama_moe_cache::set_hidden(int32_t il, const float * data, size_t n) {
     for (size_t i = 0; i < pimpl->hidden_layers.size(); ++i) {
         if (pimpl->hidden_layers[i] == il) {
             auto & h = pimpl->hidden[i];
-            std::copy(data, data + std::min(n, h.size()), h.begin());
+            const size_t dim = h.size();
+            if (dim > 0 && n >= dim && n % dim == 0) {
+                pimpl->hidden_batch[i].assign(data, data + n);
+                std::copy(data + (n - dim), data + n, h.begin());
+            } else {
+                pimpl->hidden_batch[i].clear();
+                std::copy(data, data + std::min(n, dim), h.begin());
+            }
         }
     }
 }
@@ -3840,6 +4158,8 @@ llama_moe_cache_counters llama_moe_cache::counters() const {
             res.pred_sum[il] += x;
         }
     }
+    res.pred_t_answer = p.t_answer;
+    res.n_conv        = p.n_conv;
     res.n_start       = p.n_start;
     res.n_start_all   = p.n_start_all;
     res.n_start_made  = p.n_start_made;

@@ -238,6 +238,7 @@ if (NOT WIN32)
     file(MAKE_DIRECTORY "${MOE_CACHE_REF_DIR}")
     set(MOE_CACHE_SCENARIOS lru lru-cpu-share hot-spare hot-file resize resize-warm small-buffers two-devices mtp
         jit jit-slots-2 predictor predictor-start predictor-gain predictor-cap predictor-device
+        predictor-horizon predictor-edges predictor-mtp
         graph-cache host-sum jit-share resize-split offload-fast cpu-flat cpu-fused cpu-plain kit kit-mtp)
     foreach(arch IN ITEMS qwen4exp glm5-next inkling2_loop)
         llama_test(test-moe-cache NAME test-moe-cache-${arch}-ref LABEL moe
@@ -247,7 +248,7 @@ if (NOT WIN32)
         if (arch STREQUAL "inkling2_loop")
             # a looped model has no MTP block; its tiny experts never fill a buffer, and the layer split counts the cache
             # slots, so every physical layer (and its experts) is on the first device
-            list(REMOVE_ITEM scns small-buffers two-devices mtp kit-mtp)
+            list(REMOVE_ITEM scns small-buffers two-devices mtp kit-mtp predictor-mtp)
         endif()
         foreach(scn IN LISTS scns)
             llama_test(test-moe-cache NAME test-moe-cache-${arch}-${scn} LABEL moe
