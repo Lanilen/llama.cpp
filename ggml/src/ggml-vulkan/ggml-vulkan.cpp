@@ -11183,10 +11183,8 @@ static void ggml_vk_op_f32(ggml_backend_vk_context * ctx, vk_context& subctx, co
         } break;
     case GGML_OP_ADD_ID:
         {
-            // a workgroup per row and token; the tokens past the device's y limit (65535: upstream's 70000-token
-            // test, #33162) continue in z
-            const uint32_t max_y = ctx->device->properties.limits.maxComputeWorkGroupCount[1];
-            elements = { (uint32_t)ne01, std::min((uint32_t)ne02, max_y), CEIL_DIV((uint32_t)ne02, max_y) };
+            // the shader loops over the tokens when there are more than the workgroups in y
+            elements = { (uint32_t)ne01, std::min((uint32_t)ne02, ctx->device->properties.limits.maxComputeWorkGroupCount[1]), 1 };
         } break;
     case GGML_OP_SET_ROWS:
         {
@@ -11650,11 +11648,11 @@ void ggml_vk_add_id(ggml_backend_vk_context * ctx, vk_context& subctx, const ggm
     ggml_vk_op_f32<vk_op_add_id_push_constants>(ctx, subctx, src0, src1, src2, nullptr, dst, GGML_OP_ADD_ID, {
         (uint32_t)dst->ne[0],
         (uint32_t)dst->ne[1],
+        (uint32_t)dst->ne[2],
         (uint32_t)src0->nb[1] / src0_type_size,
         (uint32_t)src0->nb[2] / src0_type_size,
         (uint32_t)src1->nb[1] / src1_type_size,
         (uint32_t)src2->nb[1] / src2_type_size,
-        (uint32_t)dst->ne[2],
     });
 }
 
