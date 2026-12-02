@@ -4,11 +4,16 @@
 #define MAT_VEC_FUSION_FLAGS_BIAS1 0x2
 #define MAT_VEC_FUSION_FLAGS_SCALE0 0x4
 #define MAT_VEC_FUSION_FLAGS_SCALE1 0x8
+// weight scale in data_fuse0; _VEC: per-output (dense) / per-expert (id), else scalar;
+// _2D (id only): per-channel-per-expert [n_out, n_expert]
+#define MAT_VEC_FUSION_FLAGS_WEIGHT_SCALE 0x10
+#define MAT_VEC_FUSION_FLAGS_WEIGHT_SCALE_VEC 0x20
+#define MAT_VEC_FUSION_FLAGS_WEIGHT_SCALE_2D 0x40
 // after the bias adds: x*post_scale + post_bias (a SCALE node), then SiLU or sigmoid (a UNARY node), in f32
-#define MAT_VEC_FUSION_FLAGS_POST_SCALE   0x10
-#define MAT_VEC_FUSION_FLAGS_POST_SILU    0x20
-#define MAT_VEC_FUSION_FLAGS_POST_SIGMOID 0x40
-#define MAT_VEC_FUSION_FLAGS_POST_TANH    0x80
+#define MAT_VEC_FUSION_FLAGS_POST_SCALE   0x100
+#define MAT_VEC_FUSION_FLAGS_POST_SILU    0x200
+#define MAT_VEC_FUSION_FLAGS_POST_SIGMOID 0x400
+#define MAT_VEC_FUSION_FLAGS_POST_TANH    0x800
 
 layout (binding = 0) readonly buffer A {A_TYPE data_a[];};
 #if defined(A_TYPEV4)
