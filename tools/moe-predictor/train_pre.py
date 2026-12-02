@@ -24,9 +24,13 @@ ap.add_argument("--rank", type=int, default=128)
 ap.add_argument("--no-text", action="store_true")
 ap.add_argument("--no-hidden", action="store_true")
 ap.add_argument("--save", default="")
+ap.add_argument("--horizons", default="", help="horizons to train (default: the end-of-prompt checkpoint's horizons)")
+ap.add_argument("--no-horizon-mask", action="store_true", help="do not mask horizon H loss to answers of length >= H")
+ap.add_argument("--target-decay", type=float, default=0.0, help="exponential half-life (tokens) for training target counts (0 = flat)")
+ap.add_argument("--val-frac", type=float, default=0.1, help="fraction of training traces held out for best-epoch selection (0 = off)")
 ap.add_argument("--layer-weight", choices=("runs", "equal"), default="runs", help="as train.py's")
 args = ap.parse_args()
-ck = torch.load(args.end)
+ck = torch.load(args.end, map_location="cpu")
 argv = sys.argv
 sys.argv = [sys.argv[0], "--hid-last-only", "--rank", str(ck["rank"]), "--horizons", ",".join(map(str, ck["horizons"])),
             "--probes", ",".join(map(str, ck["buckets"])), "--layer-weight", args.layer_weight]
@@ -35,12 +39,15 @@ from common import split, names, NL, NE, K, Trace, SLOTS, MODEL, N_EMBD, HID_LAY
 sys.argv = argv
 dev = T.dev
 torch.manual_seed(0)
-HS = [128, 512]
+HS = [int(h) for h in args.horizons.split(",")] if args.horizons else [int(h) for h in ck["horizons"]]
 NF = 5   # live64, ctx512, context (all at the turn's start), previous answer, prior
 
 tr_n, te_n = split(names())
-TR, TE = T.load(tr_n), T.load(te_n)
+fit_n, val_n = (tr_n, []) if args.epochs <= 1 else T.split_train_val(tr_n, args.val_frac)
+TR, TE = T.load(fit_n), T.load(te_n)
+VA = T.load(val_n) if val_n else None
 PTR, PTE = TR["store"], TE["store"]
+PVA = VA["store"] if VA is not None else None
 prior = ck["prior"].to(dev).view(-1)
 
 def pre_inputs(D, P, a):
@@ -85,26 +92,68 @@ d_in = (0 if args.no_hidden else len(HID_LAYERS) * N_EMBD) + (0 if args.no_text 
 model = Pre(d_in).to(dev)
 opt = torch.optim.AdamW(model.parameters(), lr=1e-3, weight_decay=1e-4)
 a_tr = np.array([a for a in range(len(TR["lens"])) if int(TR["lens"][a]) >= 32])
+lens_tr = TR["lens"].cpu().numpy()
+use_hmask = {H: (not args.no_horizon_mask) and (H > 128) and int((lens_tr[a_tr] >= H).sum()) >= 32 for H in HS}
+if len(a_tr) and all(use_hmask[H] for H in HS):
+    a_tr = a_tr[lens_tr[a_tr] >= min(HS)]
+a_va = np.array([a for a in range(len(VA["lens"])) if int(VA["lens"][a]) >= 32]) if VA is not None else np.zeros(0, dtype=np.int64)
 steps = max(1, args.epochs * ((len(a_tr) + 31) // 32))
 sched = torch.optim.lr_scheduler.OneCycleLR(opt, max_lr=1e-3, total_steps=steps, pct_start=0.1)
 t0 = time.time()
-zero = None
+lw = T.RW if args.layer_weight == "runs" else torch.ones_like(T.RW)   # as train.py's --layer-weight
+best_val, best_ep, best_state = float("inf"), -1, None
 for ep in range(args.epochs):
+    model.train()
     perm = np.random.permutation(a_tr); tl = 0.0
     for i in range(0, len(perm), 32):
         a = torch.from_numpy(perm[i:i + 32]).to(dev)
         z0 = torch.zeros_like(a)
         logp, x = pre_inputs(TR, PTR, a)
+        rem = TR["lens"][a]
         loss = torch.zeros((), device=dev)
         for H in HS:
-            tgt = T.target(TR, a, z0, H)
+            tgt = T.target(TR, a, z0, H, args.target_decay)
             q = tgt / tgt.sum(-1, keepdim=True).clamp(min=1)
-            lw = T.RW if args.layer_weight == "runs" else torch.ones_like(T.RW)   # as train.py's --layer-weight
-            loss = loss - ((q * F.log_softmax(model(logp, x, H), -1)).sum(-1) * lw).sum(-1).mean() / lw.sum()
+            ce = -((q * F.log_softmax(model(logp, x, H), -1)).sum(-1) * lw).sum(-1) / lw.sum()
+            m = (rem >= H) if use_hmask[H] else torch.ones_like(rem, dtype=torch.bool)
+            if m.any():
+                loss = loss + ce[m].mean()
+        if not loss.requires_grad:
+            sched.step()
+            continue
         opt.zero_grad(); loss.backward(); opt.step(); sched.step(); tl += float(loss.detach())
-    print(f"epoch {ep}: loss {tl / ((len(perm) + 31) // 32):.4f} ({time.time() - t0:.0f} s)", flush=True)
-    if not math.isfinite(tl / ((len(perm) + 31) // 32)):
+    tr_loss = tl / max(1, (len(perm) + 31) // 32)
+    if not math.isfinite(tr_loss):
         sys.exit(f"epoch {ep}: the loss is not finite: an input carries inf or nan, nothing saved")
+    if VA is not None and PVA is not None and len(a_va) > 0:
+        model.eval()
+        vl, vn = 0.0, 0
+        with torch.no_grad():
+            for i in range(0, len(a_va), 64):
+                a = torch.from_numpy(a_va[i:i + 64]).to(dev); z0 = torch.zeros_like(a)
+                logp, x = pre_inputs(VA, PVA, a)
+                rem = VA["lens"][a]
+                bl = 0.0
+                for H in HS:
+                    tgt = T.target(VA, a, z0, H, args.target_decay)
+                    q = tgt / tgt.sum(-1, keepdim=True).clamp(min=1)
+                    ce = -((q * F.log_softmax(model(logp, x, H), -1)).sum(-1) * lw).sum(-1) / lw.sum()
+                    m = (rem >= H) if use_hmask[H] else torch.ones_like(rem, dtype=torch.bool)
+                    if m.any():
+                        bl += float(ce[m].mean())
+                vl += bl; vn += 1
+        vl /= max(1, vn)
+        mark = ""
+        if vl < best_val:
+            best_val, best_ep = vl, ep
+            best_state = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
+            mark = " *"
+        print(f"epoch {ep}: train {tr_loss:.4f} | val {vl:.4f}{mark} ({time.time() - t0:.0f} s)", flush=True)
+    else:
+        print(f"epoch {ep}: loss {tr_loss:.4f} ({time.time() - t0:.0f} s)", flush=True)
+if best_state is not None:
+    model.load_state_dict({k: v.to(dev) for k, v in best_state.items()})
+    print(f"restored best validation epoch {best_ep} (val loss {best_val:.4f})", flush=True)
 
 # held-out: the text set, the end-of-prompt set, the set the counts alone give, and their overlap
 endm = T.Model(prior.view(NL, NE)).to(dev); endm.load_state_dict(ck["state"]); endm.eval(); model.eval()
@@ -114,8 +163,9 @@ res = {}
 def add(k, v):
     res[k] = res.get(k, 0.0) + float(v)
 short = PTE["turn_len"]
+H_eval = 128 if 128 in HS else HS[0]
 with torch.no_grad():
-    for H in (128,):
+    for H in (H_eval,):
         a_te = np.array([a for a in range(len(TE["lens"])) if int(TE["lens"][a]) >= H])
         for i in range(0, len(a_te), 64):
             a = torch.from_numpy(a_te[i:i + 64]).to(dev); z0 = torch.zeros_like(a)
@@ -144,8 +194,10 @@ with torch.no_grad():
                     # the end set, from the text set, best gain first: how many swaps reach most of its hits
                     add((g, "overlap"), (me[j] & ms[j]).sum())
 inp = "+".join(x for x, off in (("counts", False), ("hidden", args.no_hidden), ("text", args.no_text)) if not off)
-print(f"=== the answer's first 128 tokens, {S * NL} shared slots, held-out answers; start predictor from {inp}")
+print(f"=== the answer's first {H_eval} tokens, {S * NL} shared slots, held-out answers; start predictor from {inp}")
 for g in ("all", "short", "long"):
+    if (g, "n") not in res:
+        continue
     u, n = res[(g, "u")], res[(g, "n")]
     print(f"  {g:5s} ({int(n)} answers{', turn <= 256 tokens' if g == 'short' else ', turn > 256' if g == 'long' else ''}): "
           f"before the turn (the cache now) {100 * res[(g, 'before')] / u:.1f}%, live score at the start {100 * res[(g, 'live')] / u:.1f}%, "
@@ -153,4 +205,4 @@ for g in ("all", "short", "long"):
           f"swaps left to reach the end-of-prompt set: from the cache {res[(g, 'left_before')] / n:.0f}, from the text set {res[(g, 'left_text')] / n:.0f}")
 if args.save:
     torch.save({"state": model.state_dict(), "no_text": args.no_text, "no_hidden": args.no_hidden, "rank": args.rank,
-                "n_embd": N_EMBD, "n_expert_used": K}, args.save)
+                "horizons": HS, "n_embd": N_EMBD, "n_expert_used": K}, args.save)

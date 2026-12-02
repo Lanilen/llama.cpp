@@ -16,7 +16,7 @@ Model per horizon: logits[l, e] = sum_f w[f, l, bucket(t)] * logp_f[l, e] + bias
 an MLP of the hidden states (z = 0 with --no-hidden; --no-counts drops the count maps). Loss: per-layer cross entropy
 against the target distribution. Reports the top-S hit rate on the held-out traces next to the rules.
 """
-import argparse, math, sys, time
+import argparse, hashlib, math, sys, time
 import numpy as np
 import torch, torch.nn as nn, torch.nn.functional as F
 from common import *
@@ -44,6 +44,12 @@ ap.add_argument("--source-input", action="store_true", help="also the answer's s
                 "oracle selector: how much would knowing the kind of conversation add?)")
 ap.add_argument("--layer-weight", choices=("runs", "equal"), default="runs", help="the loss's weight of each layer: the "
                 "layers that run its experts (a looped layer's passes, else 1), or 1 for all (before 11-22)")
+ap.add_argument("--no-align-hidden", action="store_true", help="keep probes at fixed p instead of snapping p > 0 to hpos + 1 (lag 1)")
+ap.add_argument("--no-horizon-mask", action="store_true", help="do not mask horizon H loss to samples with remaining tokens >= H")
+ap.add_argument("--target-decay", type=float, default=0.0, help="exponential half-life (tokens) for training target counts (0 = flat window [t, t+H))")
+ap.add_argument("--answer-weight", choices=("none", "inv_sqrt", "inv"), default="inv_sqrt", help="per-sample balancing across answer lengths")
+ap.add_argument("--val-frac", type=float, default=0.1, help="fraction of training traces held out for per-epoch validation and best-epoch selection (0 = off)")
+ap.add_argument("--every", type=int, default=16, help="prediction cadence (tokens) stored in checkpoint metadata")
 ap.add_argument("--sim", default="", help="swap budgets per token for replays of the held-out answers, e.g. 1.7,8.4")
 args = ap.parse_args()
 dev = torch.device("cuda" if torch.cuda.is_available() else "cpu")
@@ -92,7 +98,7 @@ def src_of(D, a):
     return D["src_idx"][a]
 
 def scatter(D, a, t0, t1, w_fn):
-    """[B, 48*512] sum over the tokens [t0, t1) of answer a (per sample) of w_fn(k, n) * one-hot, k = token index"""
+    """[B, NL*NE] sum over the tokens [t0, t1) of answer a (per sample) of w_fn(k, start, end) * one-hot"""
     B = len(a)
     n = (t1 - t0).clamp(min=0)
     tot = int(n.sum())
@@ -104,19 +110,19 @@ def scatter(D, a, t0, t1, w_fn):
     k = torch.arange(tot, device=dev) - first[b] + t0[b]
     rows = D["off"][a][b] + k
     ix = take(D["ids"], rows).long() + LAYER                      # [tot, S, K]
-    w = w_fn(k, t1[b]).view(-1, 1, 1).expand_as(ix).float()
+    w = w_fn(k, t0[b], t1[b]).view(-1, 1, 1).expand_as(ix).float()
     out.view(-1).index_add_(0, (ix + (b * NL * NE).view(-1, 1, 1)).reshape(-1), w.reshape(-1))
     return out
 
 def features(D, a, t, prior):
     B = len(a)
     zero = torch.zeros_like(t)
-    dec = lambda hl: (lambda k, end: 0.5 ** ((end - 1 - k).float() / hl))
+    dec = lambda hl: (lambda k, start, end: 0.5 ** ((end - 1 - k).float() / hl))
     nc = D["ctx"].shape[1]
     ctx = take(D["ctx"], a).float().view(B, nc, NL * NE)
     live = ctx[:, 0] * (0.5 ** (t.float() / 64)).view(-1, 1) + scatter(D, a, zero, t, dec(64))
     c512 = ctx[:, 1] * (0.5 ** (t.float() / 512)).view(-1, 1) + scatter(D, a, zero, t, dec(512))
-    gen = scatter(D, a, zero, t, lambda k, end: torch.ones_like(k, dtype=torch.float))
+    gen = scatter(D, a, zero, t, lambda k, start, end: torch.ones_like(k, dtype=torch.float))
     g32 = scatter(D, a, zero, t, dec(32))
     g8 = scatter(D, a, zero, t, dec(8))
     extra = [ctx[:, 5]] if args.answers_map else []
@@ -154,12 +160,20 @@ def hidden(D, a, t):
         out[:, :, args.hid_layer] = keep
     return out
 
-def target(D, a, t, H):
-    e = torch.minimum(t + H, D["lens"][a])
-    c = scatter(D, a, t, e, lambda k, end: torch.ones_like(k, dtype=torch.float)).view(len(a), NL, NE)
+def target(D, a, t, H, decay_hl=0.0):
+    if decay_hl > 0.0:
+        span = max(H, int(4 * decay_hl))
+        e = torch.minimum(t + span, D["lens"][a])
+        w_fn = lambda k, start, end: 0.5 ** ((k - start).float() / decay_hl)
+    else:
+        e = torch.minimum(t + H, D["lens"][a])
+        w_fn = lambda k, start, end: torch.ones_like(k, dtype=torch.float)
+    c = scatter(D, a, t, e, w_fn).view(len(a), NL, NE)
     return c
 
 class Model(nn.Module):
+    w_mask: torch.Tensor
+
     def __init__(self, prior):
         super().__init__()
         nb = len(BUCKETS)
@@ -168,16 +182,29 @@ class Model(nn.Module):
         with torch.no_grad():
             for H in HS:
                 self.w[str(H)][0] = 1.0   # start from the live rule
+        # answer / answer32 / answer8 are identically empty at t = 0: zero their weights at bucket 0 so they cannot absorb noise
+        mask = torch.ones(NF, 1, nb)
+        if 0 in BUCKETS:
+            b0 = BUCKETS.index(0)
+            for mname in ("answer", "answer32", "answer8"):
+                if mname in MAPS:
+                    mask[MAPS.index(mname), 0, b0] = 0.0
+        self.register_buffer("w_mask", mask, persistent=False)
         self.n_slots = 1 if args.hid_last_only else 3
         self.norm = nn.LayerNorm(self.n_slots * NH * N_EMBD)
         self.mlp = nn.Sequential(nn.Linear(self.n_slots * NH * N_EMBD + nb + len(SRCS), 512), nn.GELU(), nn.Linear(512, args.rank))
         self.V = nn.ParameterDict({str(H): nn.Parameter(torch.zeros(NL * NE, args.rank)) for H in HS})
 
+    def zero_masked_weights_(self):
+        with torch.no_grad():
+            for H in HS:
+                self.w[str(H)].mul_(self.w_mask)
+
     def forward(self, logp, hid, bucket, H, src=None):
         B = logp.shape[0]
         out = self.bias[str(H)].view(1, NL, NE).expand(B, -1, -1)
         if not args.no_counts:
-            w = self.w[str(H)][:, :, bucket].permute(2, 0, 1)        # [B, NF, NL]
+            w = (self.w[str(H)] * self.w_mask)[:, :, bucket].permute(2, 0, 1)   # [B, NF, NL]
             out = out + (w.unsqueeze(-1) * logp).sum(1)
         if not args.no_hidden:
             oh = F.one_hot(bucket, len(BUCKETS)).float()
@@ -189,10 +216,70 @@ class Model(nn.Module):
             out = out + (z @ self.V[str(H)].t()).view(B, NL, NE)
         return out
 
-def samples(D, probes, H_min=32):
+def samples(D, probes, H_min=32, align=False):
     lens = D["lens"].cpu().numpy()
-    s = [(a, p) for a in range(len(lens)) for p in probes if p + H_min <= lens[a]]
-    return np.array(s, dtype=np.int64)
+    if not align:
+        s = [(a, p) for a in range(len(lens)) for p in probes if p + H_min <= lens[a]]
+        return np.array(s, dtype=np.int64).reshape(-1, 2)
+    hoff = D["hoff"].cpu().numpy()
+    hcnt = D["hcnt"].cpu().numpy()
+    hpos = D["hpos"].cpu().numpy()
+    out, seen = [], set()
+    for a in range(len(lens)):
+        la = int(lens[a])
+        o, c = int(hoff[a]), int(hcnt[a])
+        pos = hpos[o:o + c] if c > 0 else np.zeros(0, dtype=np.int64)
+        cand = pos[(pos >= 0) & (pos + 1 + H_min <= la)]
+        for p in probes:
+            if p + H_min > la:
+                continue
+            if p > 0 and len(cand) > 0:
+                best = int(cand[int(np.argmin(np.abs((cand + 1) - p)))])
+                t = best + 1
+            else:
+                t = p
+            key = (a, t)
+            if key not in seen:
+                seen.add(key)
+                out.append(key)
+    return np.array(out, dtype=np.int64).reshape(-1, 2)
+
+def mean_hid_lag(D, S_arr):
+    """average token lag (t - hpos) of the newest hidden row before t across samples S_arr"""
+    if len(S_arr) == 0:
+        return 0.0
+    hoff = D["hoff"].cpu().numpy()
+    hcnt = D["hcnt"].cpu().numpy()
+    hpos = D["hpos"].cpu().numpy()
+    lags = []
+    for a, t in S_arr:
+        o, c = int(hoff[a]), int(hcnt[a])
+        pos = hpos[o:o + c]
+        av = pos[pos < t]
+        if len(av):
+            lags.append(int(t) - int(av[-1]))
+    return float(np.mean(lags)) if lags else 0.0
+
+def nearest_buckets(t_list, bidx):
+    return torch.tensor([bidx[min(BUCKETS, key=lambda x: abs(x - t))] for t in t_list], device=dev)
+
+def split_train_val(tr_names, val_frac):
+    """deterministic per-source validation split carved out of tr_names only (never touches held-out test traces)"""
+    if val_frac <= 0.0 or len(tr_names) < 10:
+        return tr_names, []
+    by = {}
+    for n in sorted(tr_names):
+        by.setdefault(source(n), []).append(n)
+    val = set()
+    for v in by.values():
+        if len(v) < 4:
+            continue
+        ordered = sorted(v, key=lambda n: hashlib.sha1((n + ":val").encode()).hexdigest())
+        nv = max(1, round(len(ordered) * val_frac))
+        val.update(ordered[:nv])
+    if not val:
+        return tr_names, []
+    return sorted(set(tr_names) - val), sorted(val)
 
 def topk_hits(score, tgt, S):
     idx = score.topk(S, dim=-1).indices
@@ -206,8 +293,12 @@ if __name__ == "__main__":
     ck = torch.load(args.load or args.init, map_location=dev) if args.load or args.init else None
     if ck is not None:
         prior = ck["prior"].to(dev).view(-1)        # the prior is part of the model
+    fit_names, val_names = (tr_names, []) if args.load or args.epochs <= 1 else split_train_val(tr_names, args.val_frac)
+    TR = None
+    VA = None
     if not args.load:
-        TR = load(tr_names)
+        TR = load(fit_names)
+        VA = load(val_names) if val_names else None
         if ck is None:
             # the static prior: expert use over the training answers
             prior = torch.zeros(NL * NE, device=dev)
@@ -215,46 +306,143 @@ if __name__ == "__main__":
                 ids = torch.from_numpy(np.array(TR["ids"][i:i + 65536])).to(dev)
                 prior.index_add_(0, (ids.long() + LAYER).reshape(-1), torch.ones(ids.numel(), device=dev))
             prior = (prior.view(NL, NE) / prior.view(NL, NE).sum(1, keepdim=True)).view(-1)
-    print(f"loaded {0 if args.load else len(TR['lens'])} train / {len(TE['lens'])} test answers in {time.time() - t0:.0f} s, "
+    n_tr_ans = 0 if TR is None else len(TR["lens"])
+    n_va_ans = 0 if VA is None else len(VA["lens"])
+    print(f"loaded {n_tr_ans} train / {n_va_ans} val / {len(TE['lens'])} test answers in {time.time() - t0:.0f} s, "
           f"{dev.type}, reading the records from disk", flush=True)
     if args.source_input:
-        SRCS.extend(ck["sources"] if ck is not None and "sources" in ck else sorted(set(TE["src"]) | set(TR["src"])))
+        all_srcs = set(TE["src"]) | (set(TR["src"]) if TR is not None else set()) | (set(VA["src"]) if VA is not None else set())
+        SRCS.extend(ck["sources"] if ck is not None and "sources" in ck else sorted(all_srcs))
     model = Model(prior.view(NL, NE)).to(dev)
     if ck is not None:
         model.load_state_dict(ck["state"] if "state" in ck else ck)
+    align_hid = (not args.no_hidden) and (not args.no_align_hidden)
+    use_hmask = {}
+    ans_wt = None
+    S_tr = np.zeros((0, 2), dtype=np.int64)
+    S_va = np.zeros((0, 2), dtype=np.int64)
     if not args.load:
+        assert TR is not None
         opt = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=1e-4)
-        S_tr = samples(TR, PROBES)
-        steps = args.epochs * math.ceil(len(S_tr) / args.batch)
+        S_tr = samples(TR, PROBES, align=align_hid)
+        lens_tr = TR["lens"].cpu().numpy()
+        for H in HS:
+            n_full = int(((lens_tr[S_tr[:, 0]] - S_tr[:, 1]) >= H).sum()) if len(S_tr) else 0
+            # mask long horizons (H > 128, e.g. 512) to full-length targets while keeping short answers (32..127) for H <= 128
+            use_hmask[H] = (not args.no_horizon_mask) and (H > 128) and (n_full >= max(args.batch, 16))
+        if len(S_tr) and all(use_hmask[H] for H in HS):
+            # drop samples too short for every masked horizon so no minibatch is empty
+            S_tr = S_tr[(lens_tr[S_tr[:, 0]] - S_tr[:, 1]) >= min(HS)]
+        if len(S_tr):
+            cnt_a = np.bincount(S_tr[:, 0], minlength=len(lens_tr)).astype(np.float32)
+            if args.answer_weight == "inv":
+                w_arr = 1.0 / np.maximum(cnt_a[S_tr[:, 0]], 1.0)
+            elif args.answer_weight == "inv_sqrt":
+                w_arr = 1.0 / np.sqrt(np.maximum(cnt_a[S_tr[:, 0]], 1.0))
+            else:
+                w_arr = np.ones(len(S_tr), dtype=np.float32)
+            ans_wt = torch.from_numpy(w_arr).to(dev)
+        if not args.no_hidden and len(S_tr):
+            hinfo = ", ".join(f"H={H}:{'mask' if use_hmask[H] else 'all'}" for H in HS)
+            print(f"train samples: {len(S_tr)} (mean hid lag {mean_hid_lag(TR, S_tr):.2f} tok, {hinfo}, "
+                  f"answer_weight={args.answer_weight}, target_decay={args.target_decay:g})", flush=True)
+        if VA is not None:
+            S_va = samples(VA, EPROBES, align=align_hid)
+        steps = max(1, args.epochs * math.ceil(max(1, len(S_tr)) / args.batch))
         sched = torch.optim.lr_scheduler.OneCycleLR(opt, max_lr=args.lr, total_steps=steps, pct_start=0.1)
+
+    def eval_val(D_va, S_v):
+        model.eval()
+        vloss, vn = 0.0, 0
+        h0_hits, h0_tot = 0.0, 0.0
+        S_main = next(iter(SLOTS.values()))
+        lw = RW if args.layer_weight == "runs" else torch.ones_like(RW)
+        with torch.no_grad():
+            for i in range(0, len(S_v), 64):
+                s = torch.from_numpy(S_v[i:i + 64]).to(dev)
+                a, t = s[:, 0], s[:, 1]
+                logp, _ = features(D_va, a, t, prior)
+                hid = hidden(D_va, a, t) if not args.no_hidden else None
+                bucket = nearest_buckets(t.tolist(), bidx)
+                rem = D_va["lens"][a] - t
+                bloss = 0.0
+                for H in HS:
+                    tgt = target(D_va, a, t, H, args.target_decay)
+                    q = tgt / tgt.sum(-1, keepdim=True).clamp(min=1)
+                    logits = model(logp, hid, bucket, H, src_of(D_va, a))
+                    ce = -(q * F.log_softmax(logits, -1)).sum(-1)
+                    ce = (ce * lw).sum(-1) / lw.sum()
+                    m = (rem >= H) if use_hmask.get(H, False) else torch.ones_like(rem, dtype=torch.bool)
+                    if m.any():
+                        bloss += float(ce[m].mean())
+                    if H == HS[0]:
+                        p0 = (t == 0) & (rem >= H)
+                        if p0.any():
+                            tgt0 = target(D_va, a[p0], t[p0], H, 0.0)
+                            sc0 = F.softmax(logits[p0], -1) * RW.view(1, NL, 1)
+                            h0_hits += float(topk_hits(sc0.reshape(len(sc0), -1), tgt0.reshape(len(tgt0), -1), S_main * NL))
+                            h0_tot += float(tgt0.sum())
+                vloss += bloss
+                vn += 1
+        model.train()
+        return (vloss / max(1, vn)), (100.0 * h0_hits / h0_tot if h0_tot > 0 else 0.0)
+
+    best_val = float("inf")
+    best_ep = -1
+    best_state = None
     step = 0
     for ep in range(0 if args.load else args.epochs):
+        assert TR is not None
+        model.train()
         perm = np.random.permutation(len(S_tr))
         tl, tn = 0.0, 0
+        lw = RW if args.layer_weight == "runs" else torch.ones_like(RW)
         for i in range(0, len(perm), args.batch):
-            s = torch.from_numpy(S_tr[perm[i:i + args.batch]]).to(dev)
+            idx_np = perm[i:i + args.batch]
+            s = torch.from_numpy(S_tr[idx_np]).to(dev)
             a, t = s[:, 0], s[:, 1]
             logp, maps = features(TR, a, t, prior)
             hid = hidden(TR, a, t) if not args.no_hidden else None
-            bucket = torch.tensor([bidx[int(x)] for x in t.tolist()], device=dev)
+            bucket = nearest_buckets(t.tolist(), bidx)
+            rem = TR["lens"][a] - t
+            w_base = ans_wt[torch.from_numpy(idx_np).to(dev)] if ans_wt is not None else torch.ones(len(a), device=dev)
             loss = torch.zeros((), device=dev)
             for H in HS:
-                tgt = target(TR, a, t, H)
+                tgt = target(TR, a, t, H, args.target_decay)
                 q = tgt / tgt.sum(-1, keepdim=True).clamp(min=1)
                 ce = -(q * F.log_softmax(model(logp, hid, bucket, H, src_of(TR, a)), -1)).sum(-1)            # [B, NL]
-                lw = RW if args.layer_weight == "runs" else torch.ones_like(RW)
-                ce = (ce * lw).sum(-1) / lw.sum()                                                                   # [B]
+                ce = (ce * lw).sum(-1) / lw.sum()                                                             # [B]
+                wt = w_base
                 if args.switch_weight:
                     live = maps[:, 0] / maps[:, 0].sum(-1, keepdim=True).clamp(min=1e-9)
-                    tv = 0.5 * (q - live).abs().sum(-1).mean(-1)                               # 0..1 per sample
-                    wt = 1 + args.switch_weight * tv / tv.mean().clamp(min=1e-6)
-                    ce = ce * wt / wt.mean()
-                loss = loss + ce.mean()
+                    tv = 0.5 * (q - live).abs().sum(-1).mean(-1)                                              # 0..1 per sample
+                    wt = wt * (1 + args.switch_weight * tv / tv.mean().clamp(min=1e-6))
+                m = (rem >= H) if use_hmask.get(H, False) else torch.ones_like(rem, dtype=torch.bool)
+                if m.any():
+                    wm = wt[m]
+                    loss = loss + (ce[m] * wm).sum() / wm.sum().clamp(min=1e-9)
+            if not loss.requires_grad:
+                sched.step(); step += 1
+                continue
             opt.zero_grad(); loss.backward(); opt.step(); sched.step(); step += 1
             tl += float(loss.detach()); tn += 1
-        print(f"epoch {ep}: loss {tl / tn:.4f} ({time.time() - t0:.0f} s)", flush=True)
-        if not math.isfinite(tl / tn):
+        tr_loss = tl / max(1, tn)
+        if not math.isfinite(tr_loss):
             sys.exit(f"epoch {ep}: the loss is not finite: an input carries inf or nan (the records' counts?), nothing saved")
+        if VA is not None and len(S_va) > 0:
+            vl, vh0 = eval_val(VA, S_va)
+            mark = ""
+            if vl < best_val:
+                best_val, best_ep = vl, ep
+                best_state = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
+                mark = " *"
+            print(f"epoch {ep}: train {tr_loss:.4f} | val {vl:.4f} (p0/p {vh0:.2f}%){mark} ({time.time() - t0:.0f} s)", flush=True)
+        else:
+            print(f"epoch {ep}: loss {tr_loss:.4f} ({time.time() - t0:.0f} s)", flush=True)
+    if best_state is not None:
+        model.load_state_dict({k: v.to(dev) for k, v in best_state.items()})
+        print(f"restored best validation epoch {best_ep} (val loss {best_val:.4f})", flush=True)
+    model.zero_masked_weights_()
 
     # held-out: the model and the rules at each probe and horizon, micro-averaged hit rates
     model.eval()
@@ -263,14 +451,14 @@ if __name__ == "__main__":
     with torch.no_grad():
         for H in HS:
             for p in EPROBES:
-                S_te = samples(TE, [p], H_min=H)
+                S_te = samples(TE, [p], H_min=H, align=align_hid)
                 for i in range(0, len(S_te), 64):
                     s = torch.from_numpy(S_te[i:i + 64]).to(dev)
                     a, t = s[:, 0], s[:, 1]
                     logp, maps = features(TE, a, t, prior)
                     hid = hidden(TE, a, t) if not args.no_hidden else None
-                    bucket = torch.tensor([bidx[int(x)] for x in t.tolist()], device=dev)
-                    tgt = target(TE, a, t, H)
+                    bucket = nearest_buckets(t.tolist(), bidx)
+                    tgt = target(TE, a, t, H, 0.0)
                     sc = {"model": model(logp, hid, bucket, H, src_of(TE, a)), "oracle": tgt}
                     tie = prior.view(1, NL, NE) * 1e-6
                     for r, f in rules.items():
@@ -294,13 +482,14 @@ if __name__ == "__main__":
                                     r1 = res.setdefault(kk, [0.0, 0.0])
                                     r1[0] += float(hits_of(name, x[j:j + 1], tgt[j:j + 1], S)); r1[1] += float(tgt[j].sum())
     if args.by_source:
+        h_rep = 128 if 128 in HS else HS[0]
         for suf, what in (("", "per layer"), ("/p", "shared by all layers, as the cache")):
-            print(f"=== q4 by source, H 128, slots {what}: live / model / oracle at probes " + ", ".join(map(str, EPROBES)))
+            print(f"=== q4 by source, H {h_rep}, slots {what}: live / model / oracle at probes " + ", ".join(map(str, EPROBES)))
             for src in sorted(set(TE["src"])):
                 cells = []
                 for p in EPROBES:
-                    if (128, p, "oracle" + suf, src) in res:
-                        cells.append(f"{p}: " + "/".join(f"{100 * res[(128, p, c + suf, src)][0] / res[(128, p, c + suf, src)][1]:.0f}" for c in ("live", "model", "oracle")))
+                    if (h_rep, p, "oracle" + suf, src) in res:
+                        cells.append(f"{p}: " + "/".join(f"{100 * res[(h_rep, p, c + suf, src)][0] / res[(h_rep, p, c + suf, src)][1]:.0f}" for c in ("live", "model", "oracle")))
                 print(f"  {src:16s} " + "  ".join(cells))
     cols = ["live", "gen", "gen32", "model", "oracle", "live/p", "model/p", "oracle/p"]
     for sn, S in SLOTS.items():
@@ -318,17 +507,19 @@ if __name__ == "__main__":
         torch.save({"state": model.state_dict(), "prior": prior.view(NL, NE).cpu(), "buckets": BUCKETS, "horizons": HS,
                     "slots": ["last"] if args.hid_last_only else ["last", "prompt_mean", "answer_mean"],
                     "rank": args.rank, "hid_layers": HID_LAYERS, "n_embd": N_EMBD, "n_expert_used": K, "maps": MAPS, "no_hidden": args.no_hidden,
-                    "moe_layers": MODEL.get("moe_layers"), "looped": NS != NL, **({"sources": SRCS} if SRCS else {})}, args.save)
+                    "moe_layers": MODEL.get("moe_layers"), "looped": NS != NL, "every": args.every,
+                    **({"sources": SRCS} if SRCS else {})}, args.save)
 
     if args.sim:
         # swap-limited replays of a third of the held-out answers (their first 512 tokens): the live rule with the
-        # refill at 64 tokens (today's cache), the model with priority by the 128-token prediction, the 512-token one,
+        # refill at 64 tokens (today's cache), the model with priority by the first horizon, the last horizon,
         # or a mix; and the model with a full refresh at 64 tokens too
         from sim import replay
         tie = prior.view(NL, NE) * 1e-6
         lens = TE["lens"].cpu().numpy()
         budgets = [float(x) for x in args.sim.split(",")]
-        kinds = ["live+refill64", "model 128", "model mix", "model 512", "mix+full64"]
+        h0_lbl, h1_lbl = f"model {HS[0]}", f"model {HS[-1]}"
+        kinds = ["live+refill64", h0_lbl, "mix+full64"] if len(HS) == 1 else ["live+refill64", h0_lbl, "model mix", h1_lbl, "mix+full64"]
         tot = {}
         t_start = time.time()
         with torch.no_grad():
@@ -340,13 +531,13 @@ if __name__ == "__main__":
                 aa = torch.full((len(grid),), a, device=dev); tt = torch.tensor(grid, device=dev)
                 logp, maps = features(TE, aa, tt, prior)
                 hid = hidden(TE, aa, tt) if not args.no_hidden else None
-                b = torch.tensor([bidx[min(BUCKETS, key=lambda x: abs(x - t))] for t in grid], device=dev)
+                b = nearest_buckets(grid, bidx)
                 p = {H: F.softmax(model(logp, hid, b, H, src_of(TE, aa)), -1) * RW.view(1, NL, 1) for H in HS}
                 live = maps[:, 0] + tie
                 gen = maps[:, MAPS.index("answer")] + tie
                 mix = 0.5 * p[HS[0]] + 0.5 * p[HS[-1]]
-                sc = {"live+refill64": (live, gen), "model 128": (p[HS[0]], None), "model mix": (mix, None),
-                      "model 512": (p[HS[-1]], None), "mix+full64": (mix, mix)}
+                sc = {"live+refill64": (live, gen), h0_lbl: (p[HS[0]], None), "model mix": (mix, None),
+                      h1_lbl: (p[HS[-1]], None), "mix+full64": (mix, mix)}
                 ids = torch.from_numpy(np.array(TE["ids"][int(TE["off"][a]):int(TE["off"][a]) + L])).to(dev).long()
                 for kind in kinds:
                     s, full = sc[kind]
