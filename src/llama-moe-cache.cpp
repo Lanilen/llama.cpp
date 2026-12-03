@@ -3106,6 +3106,11 @@ struct llama_moe_cache::impl {
                 // (LLAMA_MOE_CACHE_JIT_BG=0: on the transfer queue of the compute, which every synchronization waits for)
                 static const bool jit_bg_env = !getenv("LLAMA_MOE_CACHE_JIT_BG") || atoi(getenv("LLAMA_MOE_CACHE_JIT_BG")) != 0;
                 bool bg = jit_bg_env && d.upload_bg != nullptr && d.upload_bg_require != nullptr;
+                // deferred hot-spare uploads share ctx->bg_ctx; wait for their copy_worker staging copies and submit
+                // them before JIT records and submits on the same background command buffer
+                if (bg && d.bg_recorded) {
+                    submit_bg(d);
+                }
                 staging = d.jit_staging;
                 for (size_t ip = 0; ip < l.experts.size(); ++ip) {
                     const size_t expert_size = l.experts[ip]->nb[2];
