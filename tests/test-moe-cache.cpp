@@ -870,22 +870,22 @@ static void scn_jit(scenario_ctx & s) {
 }
 
 // a predictor file of random weights from tools/moe-predictor/random_predictor.py; layers: with moe_predictor.layers
-static std::string predictor_file(const scenario_ctx & s, const char * name, const uint32_t n_layer, const bool start, const bool layers) {
+static std::string predictor_file(const scenario_ctx & s, const char * name, const uint32_t n_layer, const bool start, const bool layers, const bool v2 = false) {
     const std::string script = (std::filesystem::path(__FILE__).parent_path().parent_path() / "tools" / "moe-predictor" / "random_predictor.py").string();
     const std::string path   = s.tmp_dir + "/test-moe-cache-" + llama_arch_name(s.fx.arch) + "-" + std::to_string(self_pid()) + "-" + name + ".gguf";
     std::string list;
     for (uint32_t il = FIX_N_LAYER - n_layer; il < FIX_N_LAYER; il++) {
         list += (list.empty() ? "" : ",") + std::to_string(il);
     }
-    const std::string cmd = string_format("python3 '%s' '%s' %u %u %d %s %s > /dev/null 2>&1", script.c_str(), path.c_str(), n_layer, FIX_N_EXPERT,
-        llama_model_n_embd(s.fx.model.get()), start ? "start" : "2,5", layers ? list.c_str() : "");
+    const std::string cmd = string_format("python3 '%s' %s'%s' %u %u %d %s %s > /dev/null 2>&1", script.c_str(), v2 ? "--v2 " : "",
+        path.c_str(), n_layer, FIX_N_EXPERT, llama_model_n_embd(s.fx.model.get()), start ? "start" : "2,5", layers ? list.c_str() : "");
     if (std::system(cmd.c_str()) != 0) {
         throw std::runtime_error("skip: python3 with numpy is needed to run " + script);
     }
     return path;
 }
 
-enum predictor_variant { PRED_MAIN, PRED_START, PRED_GAIN, PRED_CAP, PRED_DEVICE, PRED_HORIZON };
+enum predictor_variant { PRED_MAIN, PRED_START, PRED_GAIN, PRED_CAP, PRED_DEVICE, PRED_HORIZON, PRED_V2 };
 
 // --moe-cache-predictor: the file's predictions rank the experts in place of the decayed scores. A model whose first
 // layers have no experts needs a file that names its layers, and refuses one that doesn't; so does a looped model,
@@ -895,14 +895,15 @@ static void scn_predictor(scenario_ctx & s, const predictor_variant variant) {
     const bool loop  = s.fx.arch == LLM_ARCH_INKLING2_LOOP;
     const bool dense = n_moe < FIX_N_LAYER;
     const bool named = dense || loop;
-    const std::string main  = predictor_file(s, "main", n_moe, false, named);
-    const std::string start = variant == PRED_START ? predictor_file(s, "start", n_moe, true, named) : "";
+    const bool v2    = variant == PRED_V2;
+    const std::string main  = predictor_file(s, v2 ? "main-v2" : "main", n_moe, false, named, v2);
+    const std::string start = (variant == PRED_START || v2) ? predictor_file(s, v2 ? "start-v2" : "start", n_moe, true, named, v2) : "";
     const std::string dev   = ggml_backend_dev_name(s.fx.devs[0]);
 
     llama_context_params cparams = hot_spare_params(s.fx, cache_mib(s.fx));
     cparams.moe_cache_refill    = 0;
     cparams.moe_cache_predictor = main.c_str();
-    if (variant == PRED_START) {
+    if (variant == PRED_START || v2) {
         cparams.moe_cache_predictor_start = start.c_str();
     } else if (variant == PRED_GAIN) {
         cparams.moe_cache_predictor_answer_gain = 1000.0f;
@@ -945,7 +946,7 @@ static void scn_predictor(scenario_ctx & s, const predictor_variant variant) {
         // an answer after each of the three prompts
         s.check(c.n_start == 3 && c.n_start_made <= c.n_start_all, "%zu answers' starts: %zu swaps asked for, %zu made", c.n_start, c.n_start_all, c.n_start_made);
         s.check(c.spare_small.hits > 0 && c.spare_small.swaps > 0, "the hot spare serves and swaps: %zu hits, %zu swaps", c.spare_small.hits, c.spare_small.swaps);
-        if (variant == PRED_START) {
+        if (variant == PRED_START || v2) {
             s.check(c.has_start && c.n_text > 0 && c.text_swaps > 0, "the start predictor reads the turns' text: %zu turns, %zu experts uploaded", c.n_text, c.text_swaps);
         } else if (variant == PRED_CAP) {
             s.check(c.n_start_made <= c.n_start && c.n_start_all > c.n_start, "at most 1 swap at an answer's start: %zu of %zu made at %zu starts", c.n_start_made, c.n_start_all, c.n_start);
@@ -1338,6 +1339,8 @@ static const std::vector<scenario> SCENARIOS = {
         [](scenario_ctx & s) { scn_predictor(s, PRED_DEVICE); } },
     { "predictor-horizon","LLAMA_MOE_PREDICTOR_HORIZON=2: selects a single horizon instead of averaging", 1, false,
         { { "LLAMA_MOE_PREDICTOR_HORIZON", "2" } }, [](scenario_ctx & s) { scn_predictor(s, PRED_HORIZON); } },
+    { "predictor-v2",     "moe_predictor.version 2 main + start files (dual basis, map stats, routing encoder, dynamic gate)", 1, false, {},
+        [](scenario_ctx & s) { scn_predictor(s, PRED_V2); } },
     { "predictor-edges",  "predictor edge cases: 1-token prompt tails, speculative rollback/replay, prefix-cache reset", 1, false, {},
         scn_predictor_edges },
     { "predictor-mtp",    "MTP drafts rolled back with --moe-cache-predictor: only accepted tokens count", 1, true, {},

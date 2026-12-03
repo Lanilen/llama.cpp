@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """The training pipeline end to end on made-up traces, in a temporary directory: prep.py, train.py, train_pre.py and both
-exporters, then (with --check) llama-moe-predictor-check on the exported files against their vectors.
+exporters (both v2 default and v1 backward compatibility), then (with --check) llama-moe-predictor-check on the exported
+files against their vectors.
 
   python selftest.py [--loop] [--check BUILD/bin/llama-moe-predictor-check]
 
@@ -15,6 +16,7 @@ import numpy as np
 HERE = os.path.dirname(os.path.abspath(__file__))
 NE, K, NEMB, HID = 32, 4, 64, [2, 5]
 PHYS = 6
+
 
 def make_traces(d, loop, n_traces=10, seed=0):
     rng = np.random.default_rng(seed)
@@ -52,6 +54,7 @@ def make_traces(d, loop, n_traces=10, seed=0):
     np.save(f"{d}/tok-embd.npy", rng.standard_normal((n_vocab, NEMB)).astype(np.float16))
     return slots, phys_of
 
+
 def run(cmd, env, log):
     print("$", " ".join(cmd), flush=True)
     r = subprocess.run(cmd, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
@@ -60,6 +63,7 @@ def run(cmd, env, log):
         print(r.stdout[-3000:])
         raise SystemExit(f"FAILED ({r.returncode}): {' '.join(cmd)}")
     return r.stdout
+
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -105,42 +109,59 @@ def main():
     check(np.allclose(z1["ctx"][1, 2], want1) and float(z1["ctx"][1, 4].sum()) == 0.0 and float(z1["ctx_pre"][1, 2].sum()) == 0.0,
           "conv_starts resets context/prev_answer/ctx_pre at packed conversation boundaries")
 
-    tr_args = ["--epochs", "1", "--rank", "16", "--sim", "1.0"]   # train_pre.py rebuilds the model with train.py's default probes
-    out = run([py, f"{HERE}/train.py", "--hid-last-only", "--save", f"{d}/main.pt"] + tr_args, env, log)
-    check("replay cache" in out, "train.py trained and replayed the held-out answers")
-    run([py, f"{HERE}/train_pre.py", "--end", f"{d}/main.pt", "--no-hidden", "--save", f"{d}/start.pt", "--epochs", "1",
-         "--rank", "16"], env, log)
-    run([py, f"{HERE}/export_predictor.py", f"{d}/main.pt", f"{d}/main.gguf", "--vectors", f"{d}/main.vec", "--n-vectors", "4", "--name", "selftest"], env, log)
-    run([py, f"{HERE}/export_start.py", f"{d}/start.pt", f"{d}/main.pt", f"{d}/start.gguf", "--vectors", f"{d}/start.vec", "--n-vectors", "4",
-         "--name", "selftest start"], env, log)
-
     sys.path.insert(0, os.path.join(HERE, "..", "..", "gguf-py"))
     import gguf
-    for f in ("main", "start"):
-        r = gguf.GGUFReader(f"{d}/{f}.gguf")
-        fld = r.fields.get("moe_predictor.layers")
-        layers = [int(fld.parts[i][0]) for i in fld.data] if fld is not None else None
-        n_layer = int(r.fields["moe_predictor.n_layer"].parts[-1][0])
-        if args.loop:
-            check(n_layer == PHYS and layers == list(range(PHYS)), f"{f}.gguf: {n_layer} layers, named {layers} (the physical ones)")
-        else:
-            check(n_layer == PHYS and layers is None, f"{f}.gguf: {n_layer} layers, not named (all of the model's)")
-        if f == "main":
-            w_t = next(t for t in r.tensors if t.name == "head.128.w")
-            w_arr = np.array(w_t.data, dtype=np.float32)  # (NL, NF, nb)
-            # answer, answer32, answer8 are maps 5, 6, 7; bucket 0 is index 0
-            ans_b0 = float(np.abs(w_arr[:, 5:8, 0]).max())
-            check(ans_b0 == 0.0, f"main.gguf: answer* weights at bucket 0 are zero (max={ans_b0:g})")
-    if args.check:
-        for f in ("main", "start"):
-            r = subprocess.run([args.check, f"{d}/{f}.gguf", f"{d}/{f}.vec"], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
-            check(r.returncode == 0, f"llama-moe-predictor-check {f}: {r.stdout.strip().splitlines()[-1] if r.stdout.strip() else r.returncode}")
+
+    for arch in ("v2", "v1"):
+        tr_args = ["--arch", arch, "--epochs", "1", "--rank", "16", "--mlp-width", "64", "--sim", "1.0"]
+        if arch == "v2":
+            tr_args += ["--route-dim", "8"]
+        out = run([py, f"{HERE}/train.py", "--hid-last-only", "--save", f"{d}/main-{arch}.pt"] + tr_args, env, log)
+        check("replay cache" in out, f"train.py ({arch}) trained and replayed the held-out answers")
+        pre_args = ["--arch", arch, "--end", f"{d}/main-{arch}.pt", "--no-hidden", "--save", f"{d}/start-{arch}.pt",
+                    "--epochs", "1", "--rank", "16", "--mlp-width", "64"]
+        if arch == "v2":
+            pre_args += ["--route-dim", "8"]
+        run([py, f"{HERE}/train_pre.py"] + pre_args, env, log)
+        run([py, f"{HERE}/export_predictor.py", f"{d}/main-{arch}.pt", f"{d}/main-{arch}.gguf",
+             "--vectors", f"{d}/main-{arch}.vec", "--n-vectors", "6", "--name", f"selftest {arch}"], env, log)
+        run([py, f"{HERE}/export_start.py", f"{d}/start-{arch}.pt", f"{d}/main-{arch}.pt", f"{d}/start-{arch}.gguf",
+             "--vectors", f"{d}/start-{arch}.vec", "--n-vectors", "6", "--name", f"selftest start {arch}"], env, log)
+
+        want_ver = 2 if arch == "v2" else 1
+        for role in ("main", "start"):
+            fn = f"{d}/{role}-{arch}.gguf"
+            r = gguf.GGUFReader(fn)
+            ver = int(r.fields["moe_predictor.version"].parts[-1][0])
+            check(ver == want_ver, f"{role}-{arch}.gguf: version {ver} == {want_ver}")
+            fld = r.fields.get("moe_predictor.layers")
+            layers = [int(fld.parts[i][0]) for i in fld.data] if fld is not None else None
+            n_layer = int(r.fields["moe_predictor.n_layer"].parts[-1][0])
+            if args.loop:
+                check(n_layer == PHYS and layers == list(range(PHYS)), f"{role}-{arch}.gguf: {n_layer} layers, named {layers} (the physical ones)")
+            else:
+                check(n_layer == PHYS and layers is None, f"{role}-{arch}.gguf: {n_layer} layers, not named (all of the model's)")
+            if role == "main":
+                w_t = next(t for t in r.tensors if t.name == "head.128.w")
+                w_arr = np.array(w_t.data, dtype=np.float32)  # (NL, NC, nb)
+                ans_b0 = float(np.abs(w_arr[:, 5:8, 0]).max())
+                if arch == "v2":
+                    ans_b0 = max(ans_b0, float(np.abs(w_arr[:, 9 + 5:9 + 8, 0]).max()))
+                check(ans_b0 == 0.0, f"main-{arch}.gguf: answer* static weights at bucket 0 are zero (max={ans_b0:g})")
+        if args.check:
+            for role in ("main", "start"):
+                r = subprocess.run([args.check, f"{d}/{role}-{arch}.gguf", f"{d}/{role}-{arch}.vec"],
+                                   stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+                check(r.returncode == 0,
+                      f"llama-moe-predictor-check {role}-{arch}: {r.stdout.strip().splitlines()[-1] if r.stdout.strip() else r.returncode}")
+
     if not args.keep and not fails:
         subprocess.run(["rm", "-r", "--", d])
     else:
         print(f"files in {d}")
     print("selftest " + ("passed" if not fails else f"FAILED: {len(fails)} check(s)"))
     sys.exit(1 if fails else 0)
+
 
 if __name__ == "__main__":
     main()
