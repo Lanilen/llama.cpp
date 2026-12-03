@@ -854,8 +854,8 @@ What it shows, in the order IQ4_XS on the RX 480s, then Q4 and Q6 on the R9700:
 
 ## The fork and upstream
 
-The fork follows upstream by merges, never rebases; every branch is at upstream `f4f6f2e7d` (2026-11-23), past
-upstream's `v1.0.0`. The rule for a conflict: where upstream has its own version of something the fork built and it
+The fork follows upstream by merges, never rebases; every branch is at upstream `51b2562cd` (2026-12-02), past
+upstream's `v1.1.0-dev`. The rule for a conflict: where upstream has its own version of something the fork built and it
 performs about as well in general, upstream's version stays and ours goes; ours stays only where it measures better on
 the real workload.
 
@@ -919,6 +919,17 @@ the real workload.
 - **The whole copy of a looped model's host experts** (#32807): upstream copies every expert tensor of
   `inkling2_loop` whole. The fork keeps that to the tensors the loop shares, so the layers that run once still copy
   only their selected experts, through `LLAMA_OFFLOAD_FAST`'s staging memory when it is on.
+- **Vulkan `ADD_ID` past 65,535 tokens** (#33232): upstream loops in the shader; adopted in place of the fork's
+  z-dispatch workaround on `vk-sparse-attn`.
+- **Vulkan FP8 and scaled matmul** (#29791): taken for dense `MUL_MAT`; MoE `MUL_MAT_ID` keeps the fork's flat-gathered
+  graph-level scales so the hot spare's slots stay bank-free, and the fork's mat-vec post-op fusion flags sit at
+  `0x100..0x800` (guarded off on scaled matmuls).
+- **Flash-attention bias API cleanup** (#33178) and **Vulkan `topk_moe` bias** (#32957): taken upstream, adapting the
+  fork's dense-bias thresholds (`LLAMA_ATTN_BIAS_DENSE_MIB`, `LLAMA_ATTN_BIAS_DENSE_SMALL_MIB`,
+  `GGML_VK_DISABLE_FA_INDEXED_BIAS`) and dropping the fork's duplicate `topk_moe_sigmoid_norm_bias_eps` while keeping
+  trailing scale fusion.
+- **`qwen4exp` PLE conv via `IM2COL + MUL_MAT`** (#33380): kept upstream (25 fewer nodes per graph; full 2048-position
+  logit drift matches base-vs-base noise on the R9700 and RX480x2; canary references re-recorded).
 
 Every upstream merge and every landing, with what it changed and the measurements that accepted it, is in
 [polaris-changelog.md](polaris-changelog.md).

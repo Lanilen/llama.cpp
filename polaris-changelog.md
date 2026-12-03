@@ -3,6 +3,59 @@
 What changed in the fork's `polaris` branch at each landing and each upstream merge, with the measurements that
 accepted it, newest first. [FORK.md](FORK.md) describes the fork as it is; this file is its history.
 
+## 2026-12-03: upstream merge 7 (to 51b2562cd)
+
+`polaris` 5a8878a90 → 6913807f3 (plus this docs commit). Upstream's 107 commits from `8e23278c7` to `51b2562cd`
+in 14 stages A–N, merges never rebases, across all nine branches in dependency order:
+`master` `51b2562cd`, `vk-sparse-attn` `153b9acc0`, `vk-rdna4` `375f8011f`, `vk-argmax` `8beb69990`,
+`cpu-zen-pdep` `a1048b300`, `moe-hot-spare` `512a44584`, `moe-predictor` `bb4172a4a`, `moe-tuning` `f18364205`,
+`polaris` `6913807f3`.
+
+Kept, adopted, or adapted at conflicts and logic boundaries:
+- **FA bias API cleanup (#33178):** adapted `LLAMA_ATTN_BIAS_DENSE_MIB`, `LLAMA_ATTN_BIAS_DENSE_SMALL_MIB`, and
+  `GGML_VK_DISABLE_FA_INDEXED_BIAS` to `ggml_flash_attn_ext_set_bias` / `ggml_flash_attn_ext_bias_is_indexed`; kept
+  `attn_mask.rows` (`kv_rows`), `kq_mask_f32` small-batch caching, `rel_bias_padded`, and the fork's extra indexed-bias
+  ops tests; updated `prefill_state.multi_head_mask` for the `has_bias` → `bias_indexed` rename.
+- **Vulkan `ADD_ID` past 65,535 tokens (#33232):** adopted upstream's shader loop on `vk-sparse-attn` and dropped the
+  fork's z-dispatch workaround (`4d8aaf706`), cleaning up an auto-merged duplicate `ne2` push-constant field.
+- **Vulkan FP8 & scaled matmul (#29791, #33431):** relocated the fork's `MAT_VEC_FUSION_FLAGS_POST_*` flags from
+  `0x10..0x80` to `0x100..0x800` in both `ggml-vulkan-types.h` and `mul_mat_vec_iface.glsl` to avoid colliding with
+  upstream `WEIGHT_SCALE*`; guarded `ggml_vk_can_fuse_mm_post` off on scaled matmuls; kept Merge 6's flat-gathered
+  graph-level scales for MoE `MUL_MAT_ID` while dense `MUL_MAT` uses native Vulkan scaled support.
+- **Decision model API (#33305):** updated `llama_context::output_embd_spans()` and both embedding extraction blocks to
+  read `sched_active()` instead of `sched.get()` for `LLAMA_GRAPH_CACHE` safety.
+- **Vulkan `topk_moe` bias (#32957):** adopted upstream's generalized `ggml_vk_topk_moe_norm_pattern` and `norm_bias`,
+  dropping the fork's duplicate `topk_moe_sigmoid_norm_bias_eps` while keeping trailing scale fusion
+  (`ctx->fused_topk_moe_scale`); removed an auto-merged duplicate `norm_bias` field and updated `ggml_vk_is_mm_unary_at`
+  and `start_cover` for both `<GGML_OP_CLAMP>` and `<GGML_OP_SCALE>`.
+- **`qwen4exp` PLE conv (#33380):** kept upstream's `IM2COL + MUL_MAT` simplification (25 fewer graph nodes). Because
+  switching layer-1 PLE conv from 4× `MUL+ADD` to `MUL_MAT` changes floating-point reduction order (1 float32 ULP on
+  Polaris, FP16 shared-memory staging on RDNA4 for `n_tok >= 3`), it shifts exact-bitmatch canary trajectories on
+  Flash-Next while full 2048-position logit drift matches base-vs-base noise; Flash-Next canary references (`q4`, `q6`,
+  `rx`) are re-recorded at this landing.
+
+**Verification:**
+- **14600KF + RTX 4070 Ti** (Vulkan, minimal desktop): `moe-check` passes all fork checks (**86/86** `ctest -L moe`,
+  `ops-no-fp16`, `ops-sparse`, `cpu-fusions`, `predictor-files`, `predictor-tools`, `py-compile`, `py-types`,
+  `tuner-mock`, `tuner-server`, `canary-mode`, `docs`; `ops-all` 25,735/25,735 with 5/5 repeat on `SET_ROWS(q2_0)`;
+  only upstream's two known failures in `upstream`). Head-to-head A/B: Inkling 2 Mini bit-identical default (`19f23f20`)
+  and indexed bias (`6cb8c824`), exact `TOPK_MOE` (`816 vs 816`) and `MUL_MAT_SCALE_UNARY` (`218 vs 218`) dispatch
+  counts, NVFP4 perplexity clean (`21.8080 +/- 1.53840`), and DSpark Draft Kit temp-0 (`review` `54.01` vs `52.35 tok/s`,
+  exact `175/214` draft accepts; `notes` `54.15` vs `55.34 tok/s`).
+- **1920X + R9700 & 1920X + RX480x2** (full acceptance, `5a8878a90` vs `6913807f3`):
+  - Full `test-backend-ops`: R9700 **25,764/25,764**, RX 480 **25,764/25,764**; `test-vulkan-norm-order` **0/32**
+    differ on R9700 and both RX 480s; bank `groups` and RX480x2 `splits` (`99 splits, 49 on CPU`) exact match.
+  - Full logits: Q4 2048-pos mean KL `0.0407` vs `0.0404` base-vs-base (`bs=2048`: `0.0701` vs `0.0746`); Q6 `0.0400`
+    vs `0.0387` (`bs=2048`: `0.0682` vs `0.0659`); RX480x2 1024-pos `0.0379` vs `0.0417` (`bs=1024`: `0.0416` vs
+    `0.0429`).
+  - R9700 tuned rungs (`base / final / base2`): Q4 prompts `442.9 / 443.6 / 445.0 tok/s`, gen `44.13 / 44.99 / 45.42`,
+    step `62.85 / 62.44 / 62.12 ms`; Q6 prompts `373.0 / 369.3 / 359.6`, gen `37.33 / 37.53 / 36.48`, step
+    `76.78 / 76.38 / 77.15 ms`. GLM-5.3-Flash 4/4 interleaved passes green; canary `glm` `0` flips (`max_diff 0.000000`).
+  - Inkling 2 Mini: R9700 UD-Q4_K_XL `2097 → 2127 pp`, `64.65 → 64.80 tg`; Q8_0 `2304 → 2311 pp`, `59.92 → 60.09 tg`;
+    RX 480 bit-identical text hash `8a2fa908` (`14.98 vs 14.93 tok/s`).
+  - R9700 `q4_K` `n=1..8` pinned to `COMPUTE`: `m=14336, n=8, k=4096` `58.68` vs `59.26 us` (`+1.0%`), `m=6144, n=8`
+    `30.68` vs `29.71 us` (`-3.2%`).
+
 ## 2026-12-02: MoE expert predictor runtime and training pipeline fixes
 
 `polaris` 38fac8f67 → `pred-runtime-fix` (90192c620, merged `bfdabe37c`) + `pred-pipeline-fix` (7dd6dc0ed, merged `4f2daf240`) + empirically calibrated defaults.
