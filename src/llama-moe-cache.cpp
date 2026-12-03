@@ -2451,17 +2451,17 @@ struct llama_moe_cache::impl {
         if (!resize || released) {
             return;
         }
-        verify_resident("before a release");
         // the uploads in flight write to the banks; so do the ones recorded and not submitted yet, with their copies to
-        // the staging memory: they go now, before the banks are freed (left recorded, the next submission ran them into
-        // whatever took the banks' memory, with staging the next uploads had filled - the compute buffer of a released
-        // prompt, whose first submission is LLAMA_OFFLOAD_FAST's: fn-drift-ctx)
+        // the staging memory: they go now, before verify_resident and before the banks are freed (left recorded, the
+        // next submission ran them into whatever took the banks' memory, with staging the next uploads had filled -
+        // the compute buffer of a released prompt, whose first submission is LLAMA_OFFLOAD_FAST's: fn-drift-ctx)
         finish_submits();
         for (device & d : devices) {
             if (d.bg_recorded) {
                 submit_bg(d);
             }
         }
+        verify_resident("before a release");
         for (device & d : devices) {
             if (!d.buf) {
                 continue;
@@ -2536,6 +2536,7 @@ struct llama_moe_cache::impl {
         }
         const int64_t t_start_us = ggml_time_us();
         join_installer();
+        finish_submits();
         const int64_t n_ub = std::min<int64_t>(n_tokens, hot_batch);
         std::vector<std::pair<float, int32_t>> weak;
         for (group & g : groups) {
@@ -3456,6 +3457,11 @@ struct llama_moe_cache::impl {
                 // (LLAMA_MOE_CACHE_JIT_BG=0: on the transfer queue of the compute, which every synchronization waits for)
                 static const bool jit_bg_env = !getenv("LLAMA_MOE_CACHE_JIT_BG") || atoi(getenv("LLAMA_MOE_CACHE_JIT_BG")) != 0;
                 bool bg = jit_bg_env && d.upload_bg != nullptr && d.upload_bg_require != nullptr;
+                // deferred hot-spare uploads share ctx->bg_ctx; wait for their copy_worker staging copies and submit
+                // them before JIT records and submits on the same background command buffer
+                if (bg && d.bg_recorded) {
+                    submit_bg(d);
+                }
                 staging = d.jit_staging;
                 for (size_t ip = 0; ip < l.experts.size(); ++ip) {
                     const size_t expert_size = l.experts[ip]->nb[2];
@@ -3586,6 +3592,10 @@ struct llama_moe_cache::impl {
             fflush(stderr);
         }
         join_installer();
+        // flush any deferred hot-spare copies on this device before offload_fast uses d.staging / ctx->bg_ctx
+        if (d.submit_waiting) {
+            submit_bg(d);
+        }
         // the uploads run on the transfer queue and wait for nothing the backend computes, while dst is the scheduler's
         // copy in the compute buffer, whose memory the graph's earlier tensors (the previous splits, still running) may
         // share: drain the backend first, as the backend's own copy from memory that isn't pinned does (without this
