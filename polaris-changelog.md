@@ -3,6 +3,43 @@
 What changed in the fork's `polaris` branch at each landing and each upstream merge, with the measurements that
 accepted it, newest first. [FORK.md](FORK.md) describes the fork as it is; this file is its history.
 
+## 2026-12-03: MoE expert predictor version 2 architecture
+
+`polaris` `84feccdb5` → `f1edc6812` (plus this docs commit). Adds `moe_predictor.version 2` support in
+`src/llama-moe-predictor.cpp` (100% backward compatible with `version 1` files, zero changes to `llama-moe-cache.cpp`
+or the `predict()` API), updates `tools/moe-predictor/{train.py,train_pre.py,export_predictor.py,export_start.py,random_predictor.py,selftest.py}`,
+adds the `predictor-v2` test scenario in `tests/test-moe-cache.cpp`, and optimizes the `predict()` host loop with
+zero-skipping and contiguous overlap buffers (`−29–35%` prediction latency on `1920X` CPU).
+
+Version 2 architecture additions (validated via single-feature and combined ablations across all three models):
+- **Dual count-map basis (`["logp", "sqrtp"]`):** separates smooth frequency from sharp presence/absence (`n_chan = 2 * n_maps`).
+- **Count-map summary stats (`map_stats`, `overlap_pairs`):** per-map log token mass, nonempty indicator, normalized
+  entropy, and pairwise Bhattacharyya overlaps (`sum_e sqrt(p_a * p_b)`).
+- **Cross-expert routing encoder (`route.weight [n_layer * n_expert, 64]`):** projects exact unit-sphere
+  `sqrt(p_raw) / sqrt(n_layer)` (zero when empty) of `[live64, turn, prev_answer, answer8]` (main) or
+  `[live64, context, prev_answer]` (start) into the MLP, breaking v1's diagonal per-expert barrier.
+- **Input-conditioned dynamic map gating (`head.H.dw.{weight,bias}`) + wider regularized MLP (`F=768`, `dropout=0.1`):**
+  adds `dw(z)` to static bucket weights `w[b]`.
+
+**Verification & live measurements (all 6 models checked at 100.00% top-K CPU+Vulkan parity, `8.9e-8`–`3.0e-7` max diff):**
+- **Tests:** `ctest -L moe` **89/89** (including `predictor-v2` on `qwen4exp`, `glm5-next`, `inkling2_loop`),
+  `selftest.py --loop --check` & `--check` **8/8** (`v2` + `v1`), `ty check` and `check-docs.py` **0** errors.
+- **Qwen3.8-Flash-Next (`1920X + R9700`, 20900 MiB, MTP 3 drafts, `gain=8`, 2 interleaved passes):**
+  - `UD-Q4_K_XL`: `nopred` `41.58` → `v3` `44.98` → **`v4` (`v2`) `46.53 tok/s`** (**+3.4%** vs `v3`, **+11.9%** vs
+    `nopred`; `long` `45.12 → 47.45 tok/s` +5.2%, `after-pp` `59.87 → 59.10 ms/step`, hits `78.80% → 79.12%`).
+  - `UD-Q6_K_XL`: `nopred` `32.73` → `v3` `35.50` → **`v4` (`v2`) `36.06 tok/s`** (**+1.6%** vs `v3`, **+10.2%** vs
+    `nopred`; `long` `76.76 → 75.79 ms/step`).
+- **GLM-5.3-Flash (`1920X + R9700x2`, `UD-Q3_K_XL`, 19900 MiB, MTP 2 drafts, 7 full prompts, 2 interleaved passes):**
+  - `nopred` `45.22%` / `187.4 ms/step` / `12.20 tok/s` → `v1` `48.40%` / `179.2 ms/step` / `12.99 tok/s` →
+    **`v2` `49.78%` (+1.38 pts) / `175.2 ms/step` (−2.2%) / `13.12 tok/s` / `12,770` swaps (−7.3%)**.
+- **Inkling 2 Mini (`v7`, `v2`, single horizon `H=128`):**
+  - `14600KF + RTX 4070 Ti` (8000 MiB, Draft Kit, `gain=8`, interleaved): `requests.py` `92.33%` (`v5`) → **`93.45%`**
+    (**+1.12 pts**, fewest swaps `27,707`, `code` prompt eval `+15.4%`); multi-turn `45.45 →` **`44.61 ms/step`**
+    (**−1.85%**), `−32%` start swaps, `+22%` Turn-2 prompt eval.
+  - `1920X + RX 480` (5000 MiB, 9-answer chat suite): `Q8_0` `cold/after-A/after-W/turn2` `63.76/63.42/63.37/63.13%`
+    → **`64.87/64.99/64.85/63.80%`** (**+0.67–1.57 pts**, `14.12 → 14.22 tok/s`); `Q4_K_M` `74.31/74.27/74.45/76.35%`
+    → **`75.36/75.46/75.65/77.54%`** (**+1.05–1.20 pts**).
+
 ## 2026-12-03: upstream merge 7 (to 51b2562cd)
 
 `polaris` 5a8878a90 → 6913807f3 (plus this docs commit). Upstream's 107 commits from `8e23278c7` to `51b2562cd`
