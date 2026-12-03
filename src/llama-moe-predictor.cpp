@@ -14,7 +14,7 @@
 #include <functional>
 #include <numeric>
 
-// the predictor file, version 1 (see the exporter, moe-pred/export_predictor.py):
+// the predictor file, versions 1 and 2 (see tools/moe-predictor/export_predictor.py):
 //   moe_predictor.{version, n_layer, n_expert, n_expert_used, n_embd, every}: u32; .norm_eps, .map_eps: f32
 //   moe_predictor.{hidden_layers, buckets, horizons}: i32 arrays; .hidden_slots, .maps: string arrays
 //   .layers: i32 array, optional: the model's layer of each of the n_layer layers, ascending, for a model whose every
@@ -22,13 +22,23 @@
 //   .hidden_slots: "last" (the newest token's input of each hidden layer) and/or "turn_embd_mean" (the mean of the
 //   model's token embeddings over the turn's tokens, times .turn_embd_scale, f32, default 1), in the input's order
 //   .role: "main" (default) or "start" (it predicts before the turn's prompt is processed)
+//
+// version 1:
 //   tensors (f32, ggml order): prior [n_expert, n_layer]; norm.weight, norm.bias [D]; mlp.0.weight [D + n_buckets, F],
 //   mlp.0.bias [F]; mlp.2.weight [F, R], mlp.2.bias [R]; per horizon H: head.H.w [n_buckets, n_maps, n_layer],
 //   head.H.bias [n_expert, n_layer], head.H.v [R, n_expert*n_layer]; D = n_embd per hidden layer for "last", plus n_embd
 //   for "turn_embd_mean"
-// per head: logits[l, e] = bias[l, e] + sum_f w[b, f, l] * logp_f[l, e] + v[l*n_expert + e] . z with
-// z = mlp.2(gelu_erf(mlp.0([layernorm(hidden), onehot(b)]))), b the bucket nearest to t, logp_f = log(p_f + map_eps)
-// where p_f is map f made a distribution per layer (uniform if the layer has no counts); prediction = softmax over e
+//   per head: logits[l, e] = bias[l, e] + sum_f w[b, f, l] * logp_f[l, e] + v[l*n_expert + e] . z with
+//   z = mlp.2(gelu_erf(mlp.0([layernorm(hidden), onehot(b)]))), b the bucket nearest to t, logp_f = log(p_f + map_eps)
+//   where p_f is map f made a distribution per layer (uniform if the layer has no counts); prediction = softmax over e
+//
+// version 2 adds optional count-map features and input-conditioned dynamic map gating (100% compatible with v1 files):
+//   .basis: string array of count-map bases ("logp", and optionally "sqrtp" -> n_chan = n_maps * n_basis)
+//   .map_stats: u32 (1: append [log1p(mean_mass/K)/8, mean_mass > 0, norm_entropy] per map -> 3*n_maps floats to MLP input)
+//   .overlap_pairs: i32 array of flat (a, b) map index pairs (append Bhattacharyya overlap sum_e sqrt(p_a * p_b) per pair)
+//   .route_maps: i32 array of map indices projected by route.weight [n_layer*n_expert, R_c] on unit-sphere
+//                sqrt(p_raw)/sqrt(n_layer) (0 for empty maps) and concatenated onto the MLP input
+//   .dyn_gate: u32 (1: per horizon head.H.dw.weight [R, n_chan*n_layer], head.H.dw.bias [n_chan*n_layer] added to w[b])
 
 static const char * const MAP_NAMES[llama_moe_predictor::MAP_COUNT] = {
     "live64", "ctx512", "context", "turn", "prev_answer", "answer", "answer32", "answer8", "prior",
@@ -39,9 +49,11 @@ const char * llama_moe_predictor::map_name(map_kind k) {
 }
 
 struct llama_moe_predictor::impl {
+    uint32_t version = 1;
     int32_t n_layer  = 0; // the predictor's own layers
     std::vector<int32_t> layers; // the model's layer of each
     int32_t n_expert = 0;
+    int32_t n_expert_used = 1;
     int32_t n_embd   = 0;
     int32_t every    = 16;
     float   norm_eps = 1e-5f;
@@ -51,10 +63,17 @@ struct llama_moe_predictor::impl {
     bool    use_turn = false;
     bool    turn_first = false; // the turn embedding comes before the hidden rows in the input
     bool    start    = false;
+    bool    use_sqrtp    = false; // v2: dual basis [logp, sqrtp]
+    bool    use_stats    = false; // v2: [mass, nonempty, entropy] per map
+    bool    use_dyn_gate = false; // v2: per-horizon dynamic map weight delta dw(z)
+    int32_t n_chan       = 0;     // n_maps * (use_sqrtp ? 2 : 1)
+    int32_t route_dim    = 0;     // v2: R_c of route.weight, 0 if route_maps empty
     std::vector<int32_t>  hidden_layers;
     std::vector<map_kind> maps;
     std::vector<int32_t>  buckets;
     std::vector<int32_t>  horizons;
+    std::vector<int32_t>  overlap_pairs; // v2: flat [a0, b0, a1, b1, ...]
+    std::vector<int32_t>  route_maps;    // v2: indices into maps
     std::vector<float>    prior; // [n_layer*n_expert]
 
     ggml_backend_ptr        backend;
@@ -63,11 +82,16 @@ struct llama_moe_predictor::impl {
     ggml_context_ptr        ctx_g;   // graph
     ggml_gallocr_t          galloc = nullptr;
     ggml_cgraph *           gf     = nullptr;
-    ggml_tensor *           in_hid  = nullptr; // [D]
-    ggml_tensor *           in_b    = nullptr; // [n_buckets] one-hot
-    ggml_tensor *           in_logp = nullptr; // [n_maps, n_expert, n_layer]
-    std::vector<ggml_tensor *> out;           // per horizon [n_expert, n_layer]
-    std::vector<float>      logp;              // host copy of in_logp
+    ggml_tensor *           in_hid   = nullptr; // [D]
+    ggml_tensor *           in_b     = nullptr; // [n_buckets] one-hot
+    ggml_tensor *           in_basis = nullptr; // [n_chan, n_expert, n_layer]
+    ggml_tensor *           in_stats = nullptr; // [d_stats] (v2, optional)
+    ggml_tensor *           in_route = nullptr; // [n_layer*n_expert, n_route_maps] (v2, optional)
+    std::vector<ggml_tensor *> out;             // per horizon [n_expert, n_layer]
+    std::vector<float>      basis;              // host copy of in_basis
+    std::vector<float>      stats;              // host copy of in_stats
+    std::vector<float>      route_in;           // host copy of in_route
+    std::vector<float>      sqrtp_tmp;          // host scratch [n_maps * n_layer * n_expert] if overlap_pairs without use_sqrtp
 
     ~impl() {
         if (galloc) {
@@ -137,12 +161,16 @@ std::unique_ptr<llama_moe_predictor> llama_moe_predictor::load(const std::string
     if (k_arch < 0 || std::string(gguf_get_val_str(g, k_arch)) != "moe-predictor") {
         return fail("not a predictor file (general.architecture is not moe-predictor)");
     }
-    uint32_t version = 0, f_layer = 0, f_expert = 0, f_embd = 0, every = 16;
-    if (!u32("version", version) || version != 1) {
-        return fail("unsupported predictor file version " + std::to_string(version) + ", this build reads version 1");
+    uint32_t version = 0, f_layer = 0, f_expert = 0, f_expert_used = 1, f_embd = 0, every = 16;
+    if (!u32("version", version) || (version != 1 && version != 2)) {
+        return fail("unsupported predictor file version " + std::to_string(version) + ", this build reads versions 1 and 2");
     }
     if (!u32("n_layer", f_layer) || !u32("n_expert", f_expert) || !u32("n_embd", f_embd)) {
         return fail("missing n_layer, n_expert or n_embd");
+    }
+    u32("n_expert_used", f_expert_used);
+    if (f_expert_used == 0) {
+        return fail("n_expert_used must be positive");
     }
     // the model's layer of each of the file's: its own list, or every layer of the model in order
     std::vector<int32_t> f_layers;
@@ -165,7 +193,10 @@ std::unique_ptr<llama_moe_predictor> llama_moe_predictor::load(const std::string
 
     std::unique_ptr<llama_moe_predictor> p(new llama_moe_predictor());
     impl & m = *p->pimpl;
-    m.n_layer = (int32_t) f_layer; m.layers = f_layers; m.n_expert = n_expert; m.n_embd = n_embd; m.every = std::max<int32_t>(1, (int32_t) every);
+    m.version = version;
+    m.n_layer = (int32_t) f_layer; m.layers = f_layers; m.n_expert = n_expert;
+    m.n_expert_used = (int32_t) f_expert_used; m.n_embd = n_embd;
+    m.every = std::max<int32_t>(1, (int32_t) every);
     if (const int64_t k = key("norm_eps"); k >= 0) { m.norm_eps = gguf_get_val_f32(g, k); }
     if (const int64_t k = key("map_eps");  k >= 0) { m.map_eps  = gguf_get_val_f32(g, k); }
     if (const int64_t k = key("turn_embd_scale"); k >= 0) { m.turn_scale = gguf_get_val_f32(g, k); }
@@ -211,11 +242,61 @@ std::unique_ptr<llama_moe_predictor> llama_moe_predictor::load(const std::string
         return fail("no buckets or horizons, or unsorted buckets");
     }
 
-    // the tensors, with the shapes the version 1 contract gives them
+    const int64_t NF = m.maps.size();
+    if (version == 2) {
+        std::vector<std::string> basis_names;
+        if (strs("basis", basis_names)) {
+            if (basis_names.size() == 1 && basis_names[0] == "logp") {
+                m.use_sqrtp = false;
+            } else if (basis_names.size() == 2 && basis_names[0] == "logp" && basis_names[1] == "sqrtp") {
+                m.use_sqrtp = true;
+            } else {
+                return fail("unsupported basis list (expected [\"logp\"] or [\"logp\", \"sqrtp\"])");
+            }
+        }
+        uint32_t v_stats = 0, v_dg = 0;
+        if (u32("map_stats", v_stats)) {
+            m.use_stats = v_stats != 0;
+        }
+        if (u32("dyn_gate", v_dg)) {
+            m.use_dyn_gate = v_dg != 0;
+        }
+        i32s("overlap_pairs", m.overlap_pairs);
+        if (m.overlap_pairs.size() % 2 != 0) {
+            return fail("overlap_pairs must have an even number of map indices");
+        }
+        for (int32_t idx : m.overlap_pairs) {
+            if (idx < 0 || idx >= (int32_t) NF) {
+                return fail("overlap_pairs map index out of range");
+            }
+        }
+        i32s("route_maps", m.route_maps);
+        for (int32_t idx : m.route_maps) {
+            if (idx < 0 || idx >= (int32_t) NF) {
+                return fail("route_maps map index out of range");
+            }
+        }
+    }
+    m.n_chan = (int32_t) (NF * (m.use_sqrtp ? 2 : 1));
+
+    // the tensors, with the shapes the version 1 / 2 contract gives them
     const int64_t D  = (int64_t) m.hidden_layers.size()*n_embd + (m.use_turn ? n_embd : 0);
     const int64_t NB = m.buckets.size();
-    const int64_t NF = m.maps.size();
+    const int64_t NC = m.n_chan;
     const int64_t NE = n_expert, NL = m.n_layer;
+    const int64_t D_stats = (m.use_stats ? 3*NF : 0) + (int64_t) m.overlap_pairs.size()/2;
+    const int64_t NR = m.route_maps.size();
+    int64_t R_c = 0;
+    if (NR > 0) {
+        const ggml_tensor * t_route = ggml_get_tensor(ctx_meta, "route.weight");
+        if (!t_route || t_route->type != GGML_TYPE_F32 || ggml_n_dims(t_route) > 2 || t_route->ne[0] != NL*NE || t_route->ne[1] <= 0) {
+            return fail("missing or invalid route.weight");
+        }
+        R_c = t_route->ne[1];
+        m.route_dim = (int32_t) R_c;
+    }
+    const int64_t D_route = NR * R_c;
+
     ggml_tensor * t_mlp0 = ggml_get_tensor(ctx_meta, "mlp.0.weight");
     ggml_tensor * t_mlp2 = ggml_get_tensor(ctx_meta, "mlp.2.weight");
     if (!t_mlp0 || !t_mlp2) {
@@ -225,11 +306,19 @@ std::unique_ptr<llama_moe_predictor> llama_moe_predictor::load(const std::string
     struct want { std::string name; std::vector<int64_t> ne; };
     std::vector<want> wants = {
         { "prior", { NE, NL } }, { "norm.weight", { D } }, { "norm.bias", { D } },
-        { "mlp.0.weight", { D + NB, F } }, { "mlp.0.bias", { F } }, { "mlp.2.weight", { F, R } }, { "mlp.2.bias", { R } },
+        { "mlp.0.weight", { D + NB + D_stats + D_route, F } }, { "mlp.0.bias", { F } },
+        { "mlp.2.weight", { F, R } }, { "mlp.2.bias", { R } },
     };
+    if (NR > 0) {
+        wants.push_back({ "route.weight", { NL*NE, R_c } });
+    }
     for (int32_t H : m.horizons) {
         const std::string h = "head." + std::to_string(H) + ".";
-        wants.push_back({ h + "w", { NB, NF, NL } });
+        wants.push_back({ h + "w", { NB, NC, NL } });
+        if (m.use_dyn_gate) {
+            wants.push_back({ h + "dw.weight", { R, NC*NL } });
+            wants.push_back({ h + "dw.bias", { NC*NL } });
+        }
         wants.push_back({ h + "bias", { NE, NL } });
         wants.push_back({ h + "v", { R, NE*NL } });
     }
@@ -303,32 +392,52 @@ std::unique_ptr<llama_moe_predictor> llama_moe_predictor::load(const std::string
 
     // the graph, built once: the bucket is an input (one-hot), so it doesn't change
     {
-        const size_t n_nodes = 64 + 16*m.horizons.size();
+        const size_t n_nodes = 96 + 24*m.horizons.size();
         ggml_init_params ip = { ggml_tensor_overhead()*n_nodes + ggml_graph_overhead_custom(n_nodes, false), nullptr, true };
         m.ctx_g.reset(ggml_init(ip));
         ggml_context * ctx = m.ctx_g.get();
         auto W = [&](const std::string & name) { return ggml_get_tensor(m.ctx_w.get(), name.c_str()); };
 
-        m.in_hid  = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, D);
-        m.in_b    = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, NB);
-        m.in_logp = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, NF, NE, NL);
-        for (ggml_tensor * t : { m.in_hid, m.in_b, m.in_logp }) {
+        m.in_hid   = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, D);
+        m.in_b     = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, NB);
+        m.in_basis = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, NC, NE, NL);
+        for (ggml_tensor * t : { m.in_hid, m.in_b, m.in_basis }) {
             ggml_set_input(t);
+        }
+        if (D_stats > 0) {
+            m.in_stats = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, D_stats);
+            ggml_set_input(m.in_stats);
+        }
+        if (NR > 0) {
+            m.in_route = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, NL*NE, NR);
+            ggml_set_input(m.in_route);
         }
 
         ggml_tensor * h = ggml_norm(ctx, m.in_hid, m.norm_eps);
         h = ggml_add(ctx, ggml_mul(ctx, h, W("norm.weight")), W("norm.bias"));
         ggml_tensor * x = ggml_concat(ctx, h, m.in_b, 0);
+        if (m.in_stats) {
+            x = ggml_concat(ctx, x, m.in_stats, 0);
+        }
+        if (m.in_route) {
+            ggml_tensor * r = ggml_mul_mat(ctx, W("route.weight"), m.in_route); // [R_c, NR]
+            r = ggml_reshape_1d(ctx, r, D_route);
+            x = ggml_concat(ctx, x, r, 0);
+        }
         ggml_tensor * y = ggml_gelu_erf(ctx, ggml_add(ctx, ggml_mul_mat(ctx, W("mlp.0.weight"), x), W("mlp.0.bias")));
         ggml_tensor * z = ggml_add(ctx, ggml_mul_mat(ctx, W("mlp.2.weight"), y), W("mlp.2.bias"));
 
         m.gf = ggml_new_graph_custom(ctx, n_nodes, false);
         for (int32_t H : m.horizons) {
             const std::string hn = "head." + std::to_string(H) + ".";
-            // the weights of the bucket: [n_buckets, n_maps*n_layer] times the one-hot
-            ggml_tensor * wb = ggml_mul_mat(ctx, ggml_reshape_2d(ctx, W(hn + "w"), NB, NF*NL), m.in_b);
-            wb = ggml_reshape_3d(ctx, wb, NF, 1, NL);
-            ggml_tensor * counts = ggml_sum_rows(ctx, ggml_mul(ctx, m.in_logp, wb));          // [1, n_expert, n_layer]
+            // the weights of the bucket: [n_buckets, n_chan*n_layer] times the one-hot
+            ggml_tensor * wb = ggml_mul_mat(ctx, ggml_reshape_2d(ctx, W(hn + "w"), NB, NC*NL), m.in_b);
+            if (m.use_dyn_gate) {
+                ggml_tensor * dw = ggml_add(ctx, ggml_mul_mat(ctx, W(hn + "dw.weight"), z), W(hn + "dw.bias"));
+                wb = ggml_add(ctx, wb, dw);
+            }
+            wb = ggml_reshape_3d(ctx, wb, NC, 1, NL);
+            ggml_tensor * counts = ggml_sum_rows(ctx, ggml_mul(ctx, m.in_basis, wb));         // [1, n_expert, n_layer]
             counts = ggml_reshape_2d(ctx, counts, NE, NL);
             ggml_tensor * hv = ggml_reshape_2d(ctx, ggml_mul_mat(ctx, W(hn + "v"), z), NE, NL);
             ggml_tensor * logits = ggml_add(ctx, ggml_add(ctx, counts, hv), W(hn + "bias"));
@@ -341,42 +450,125 @@ std::unique_ptr<llama_moe_predictor> llama_moe_predictor::load(const std::string
         if (!ggml_gallocr_alloc_graph(m.galloc, m.gf)) {
             return fail("cannot allocate the graph");
         }
-        m.logp.resize(NF*NE*NL);
+        m.basis.resize(NC*NE*NL);
+        if (D_stats > 0) {
+            m.stats.resize(D_stats);
+            if (!m.overlap_pairs.empty() && !m.use_sqrtp) {
+                m.sqrtp_tmp.resize(NF*NL*NE);
+            }
+        }
+        if (NR > 0) {
+            m.route_in.resize(NR*NL*NE);
+        }
     }
 
     std::string names;
     for (map_kind k : m.maps) {
         names += std::string(names.empty() ? "" : " ") + map_name(k);
     }
-    LLAMA_LOG_INFO("%s: %s: %s predictor for layers %d to %d, %zu horizons every %d tokens from the inputs of %zu layers%s and %zu count maps (%s), on %s\n",
-        __func__, fn, m.start ? "start" : "main", m.layers.front(), m.layers.back(), m.horizons.size(), m.every, m.hidden_layers.size(),
-        m.use_turn ? ", the turn's mean token embedding" : "", m.maps.size(), names.c_str(), ggml_backend_dev_name(dev));
+    LLAMA_LOG_INFO("%s: %s: v%u %s predictor for layers %d to %d, %zu horizons every %d tokens from the inputs of %zu layers%s and %zu count maps (%s)%s, on %s\n",
+        __func__, fn, m.version, m.start ? "start" : "main", m.layers.front(), m.layers.back(), m.horizons.size(), m.every, m.hidden_layers.size(),
+        m.use_turn ? ", the turn's mean token embedding" : "", m.maps.size(), names.c_str(),
+        m.version >= 2 ? (m.route_dim > 0 ? " + v2 gate/stats/route" : " + v2 gate/stats") : "",
+        ggml_backend_dev_name(dev));
     return p;
 }
 
 bool llama_moe_predictor::predict(const std::vector<const float *> & maps, const std::vector<const float *> & hidden, int64_t t,
                                   std::vector<std::vector<float>> & out, const float * turn_embd) {
     impl & m = *pimpl;
-    const int64_t NF = m.maps.size(), NE = m.n_expert, NL = m.n_layer;
+    const int64_t NF = m.maps.size(), NC = m.n_chan, NE = m.n_expert, NL = m.n_layer;
+    const int64_t NR = m.route_maps.size();
     GGML_ASSERT(maps.size() == m.maps.size() && hidden.size() == m.hidden_layers.size());
     GGML_ASSERT(!m.use_turn || turn_embd != nullptr);
 
-    // each map as a distribution per layer, its log in [n_maps, n_expert, n_layer] order
+    const bool need_stats = m.in_stats != nullptr;
+    const bool need_ov = !m.overlap_pairs.empty();
+    const bool need_sqrtp = m.use_sqrtp || need_ov;
+    const float inv_sqrt_nl = 1.0f / sqrtf((float) NL);
+    const double inv_log_ne = 1.0 / log((double) NE);
+    std::vector<float> mean_mass(need_stats ? NF : 0, 0.0f);
+
+    // each map as a distribution per layer, its basis channels in [n_chan, n_expert, n_layer] order
     for (int64_t f = 0; f < NF; ++f) {
         const float * src = m.maps[f] == MAP_PRIOR ? m.prior.data() : maps[f];
+        double sum_f = 0.0;
+        double ent_f = 0.0;
         for (int64_t l = 0; l < NL; ++l) {
             const float * row = src + l*NE;
             double sum = 0.0;
             for (int64_t e = 0; e < NE; ++e) {
                 sum += row[e];
             }
+            const bool has_cnt = sum > 0.0;
+            const double denom = std::max(sum, 1e-9);
+            sum_f += sum;
             for (int64_t e = 0; e < NE; ++e) {
-                const float p = sum > 0.0 ? (float) (row[e]/std::max(sum, 1e-9)) : 1.0f/NE;
-                m.logp[(l*NE + e)*NF + f] = logf(p + m.map_eps);
+                const float p_raw = (float) (row[e] / denom);
+                const float p = has_cnt ? p_raw : 1.0f/NE;
+                const int64_t base = (l*NE + e)*NC;
+                m.basis[base + f] = logf(p + m.map_eps);
+                if (need_sqrtp) {
+                    const float sp = sqrtf(p);
+                    if (m.use_sqrtp) {
+                        m.basis[base + NF + f] = sp;
+                    } else {
+                        m.sqrtp_tmp[(f*NL + l)*NE + e] = sp;
+                    }
+                }
+                if (m.use_stats) {
+                    ent_f -= (double) p * log((double) std::max(p, 1e-9f));
+                }
+                for (int64_t rm = 0; rm < NR; ++rm) {
+                    if (m.route_maps[rm] == (int32_t) f) {
+                        m.route_in[rm*(NL*NE) + l*NE + e] = has_cnt ? (sqrtf(std::max(p_raw, 0.0f)) * inv_sqrt_nl) : 0.0f;
+                    }
+                }
+            }
+        }
+        if (need_stats) {
+            mean_mass[f] = (float) ((sum_f / (double) NL) / (double) m.n_expert_used);
+            if (m.use_stats) {
+                m.stats[f]        = log1pf(mean_mass[f]) / 8.0f;
+                m.stats[NF + f]   = mean_mass[f] > 0.0f ? 1.0f : 0.0f;
+                m.stats[2*NF + f] = (float) ((ent_f / (double) NL) * inv_log_ne);
             }
         }
     }
-    ggml_backend_tensor_set(m.in_logp, m.logp.data(), 0, m.logp.size()*sizeof(float));
+    if (need_ov) {
+        const size_t off_ov = m.use_stats ? (size_t) (3*NF) : 0;
+        const size_t n_pairs = m.overlap_pairs.size() / 2;
+        for (size_t k = 0; k < n_pairs; ++k) {
+            const int64_t fa = m.overlap_pairs[2*k];
+            const int64_t fb = m.overlap_pairs[2*k + 1];
+            if (mean_mass[fa] > 0.0f && mean_mass[fb] > 0.0f) {
+                double bc = 0.0;
+                if (m.use_sqrtp) {
+                    for (int64_t idx = 0; idx < NL*NE; ++idx) {
+                        const int64_t base = idx*NC + NF;
+                        bc += (double) m.basis[base + fa] * (double) m.basis[base + fb];
+                    }
+                } else {
+                    const float * sa = m.sqrtp_tmp.data() + fa*(NL*NE);
+                    const float * sb = m.sqrtp_tmp.data() + fb*(NL*NE);
+                    for (int64_t idx = 0; idx < NL*NE; ++idx) {
+                        bc += (double) sa[idx] * (double) sb[idx];
+                    }
+                }
+                m.stats[off_ov + k] = (float) (bc / (double) NL);
+            } else {
+                m.stats[off_ov + k] = 0.0f;
+            }
+        }
+    }
+
+    ggml_backend_tensor_set(m.in_basis, m.basis.data(), 0, m.basis.size()*sizeof(float));
+    if (m.in_stats) {
+        ggml_backend_tensor_set(m.in_stats, m.stats.data(), 0, m.stats.size()*sizeof(float));
+    }
+    if (m.in_route) {
+        ggml_backend_tensor_set(m.in_route, m.route_in.data(), 0, m.route_in.size()*sizeof(float));
+    }
     const size_t off_hid = m.turn_first ? 1 : 0;
     for (size_t i = 0; i < hidden.size(); ++i) {
         ggml_backend_tensor_set(m.in_hid, hidden[i], (i + off_hid)*m.n_embd*sizeof(float), m.n_embd*sizeof(float));

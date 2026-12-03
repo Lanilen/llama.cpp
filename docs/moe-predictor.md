@@ -1014,7 +1014,7 @@ physical layers:
 
 ## The file format
 
-`moe_predictor.version` 1, written by `export_predictor.py` and `export_start.py` and read by
+`moe_predictor.version` 1 and 2, written by `export_predictor.py` and `export_start.py` and read by
 `src/llama-moe-predictor.cpp`:
 
 - **Metadata:**
@@ -1030,12 +1030,20 @@ physical layers:
     `turn_embd_scale`.
   - `maps`: the count maps, in order, by the names above.
   - `buckets`, `horizons`, `every` (tokens between predictions), `norm_eps`, `map_eps`.
+  - **Version 2 optional metadata:**
+    - `basis`: string array of count-map basis functions (`["logp", "sqrtp"]` -> `n_chan = 2 * n_maps`; default `["logp"]`).
+    - `map_stats` (`u32`): when `1`, appends `[log1p(mean_mass / K) / 8, mean_mass > 0, norm_entropy]` per map (`3 * n_maps` floats) to the MLP input.
+    - `overlap_pairs` (`i32` array): flat `(a, b)` map index pairs; appends each pair's mean Bhattacharyya overlap `sum_e sqrt(p_a * p_b)` to the MLP input.
+    - `route_maps` (`i32` array): map indices whose unit-sphere vectors `sqrt(p_raw) / sqrt(n_layer)` (zero when empty) are projected by `route.weight` (`[n_layer * n_expert, R_c]`) and concatenated onto the MLP input.
+    - `dyn_gate` (`u32`): when `1`, each horizon adds `head.H.dw(z)` to its bucket count-map weights `head.H.w[b]`.
 - **Tensors** (ggml order, the first dimension contiguous):
   - `prior [n_expert, n_layer]`;
   - `norm.weight`, `norm.bias [D]`;
-  - `mlp.0.weight [D + n_buckets, F]`, `mlp.0.bias [F]`;
+  - `mlp.0.weight [D + n_buckets + D_extra, F]`, `mlp.0.bias [F]` (`D_extra = 0` in version 1);
   - `mlp.2.weight [F, R]`, `mlp.2.bias [R]`;
-  - per horizon: `head.H.w [n_buckets, n_maps, n_layer]`, `head.H.bias [n_expert, n_layer]`,
-    `head.H.v [R, n_expert * n_layer]`.
+  - version 2 optional: `route.weight [n_layer * n_expert, R_c]` (when `route_maps` is non-empty);
+  - per horizon: `head.H.w [n_buckets, n_chan, n_layer]` (`n_chan = n_maps` in v1), version 2 optional
+    `head.H.dw.weight [R, n_chan * n_layer]` and `head.H.dw.bias [n_chan * n_layer]` (when `dyn_gate = 1`),
+    `head.H.bias [n_expert, n_layer]`, `head.H.v [R, n_expert * n_layer]`.
 
-A file that keeps to the contract replaces another without code changes. A new kind of input needs a new version.
+Version 1 files remain supported without change. A file that keeps to either contract replaces another without code changes.
