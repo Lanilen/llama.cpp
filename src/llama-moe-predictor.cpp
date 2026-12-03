@@ -453,7 +453,7 @@ std::unique_ptr<llama_moe_predictor> llama_moe_predictor::load(const std::string
         m.basis.resize(NC*NE*NL);
         if (D_stats > 0) {
             m.stats.resize(D_stats);
-            if (!m.overlap_pairs.empty() && !m.use_sqrtp) {
+            if (!m.overlap_pairs.empty()) {
                 m.sqrtp_tmp.resize(NF*NL*NE);
             }
         }
@@ -487,11 +487,24 @@ bool llama_moe_predictor::predict(const std::vector<const float *> & maps, const
     const bool need_sqrtp = m.use_sqrtp || need_ov;
     const float inv_sqrt_nl = 1.0f / sqrtf((float) NL);
     const double inv_log_ne = 1.0 / log((double) NE);
+    const float inv_ne = 1.0f / (float) NE;
+    const float log_eps = logf(m.map_eps);
+    const float log_unif = logf(inv_ne + m.map_eps);
+    const float sqrt_unif = sqrtf(inv_ne);
+    const double ent_unif = log((double) NE);
     std::vector<float> mean_mass(need_stats ? NF : 0, 0.0f);
 
     // each map as a distribution per layer, its basis channels in [n_chan, n_expert, n_layer] order
     for (int64_t f = 0; f < NF; ++f) {
         const float * src = m.maps[f] == MAP_PRIOR ? m.prior.data() : maps[f];
+        float * sq_dst = need_ov ? (m.sqrtp_tmp.data() + f*(NL*NE)) : nullptr;
+        int64_t rm_first = -1;
+        bool rm_multi = false;
+        for (int64_t rm = 0; rm < NR; ++rm) {
+            if (m.route_maps[rm] == (int32_t) f) {
+                if (rm_first < 0) { rm_first = rm; } else { rm_multi = true; }
+            }
+        }
         double sum_f = 0.0;
         double ent_f = 0.0;
         for (int64_t l = 0; l < NL; ++l) {
@@ -500,28 +513,58 @@ bool llama_moe_predictor::predict(const std::vector<const float *> & maps, const
             for (int64_t e = 0; e < NE; ++e) {
                 sum += row[e];
             }
-            const bool has_cnt = sum > 0.0;
-            const double denom = std::max(sum, 1e-9);
-            sum_f += sum;
-            for (int64_t e = 0; e < NE; ++e) {
-                const float p_raw = (float) (row[e] / denom);
-                const float p = has_cnt ? p_raw : 1.0f/NE;
-                const int64_t base = (l*NE + e)*NC;
-                m.basis[base + f] = logf(p + m.map_eps);
-                if (need_sqrtp) {
-                    const float sp = sqrtf(p);
-                    if (m.use_sqrtp) {
-                        m.basis[base + NF + f] = sp;
-                    } else {
-                        m.sqrtp_tmp[(f*NL + l)*NE + e] = sp;
-                    }
+            const int64_t row_off = l*NE;
+            float * b_ptr = m.basis.data() + row_off*NC + f;
+            float * s_ptr = m.use_sqrtp ? (b_ptr + NF) : nullptr;
+            float * sq_row = sq_dst ? (sq_dst + row_off) : nullptr;
+            float * r_row = rm_first >= 0 ? (m.route_in.data() + rm_first*(NL*NE) + row_off) : nullptr;
+
+            if (sum <= 0.0) {
+                // empty map/layer: uniform distribution, zero transcendental calls
+                for (int64_t e = 0; e < NE; ++e) {
+                    b_ptr[e*NC] = log_unif;
+                }
+                if (s_ptr) {
+                    for (int64_t e = 0; e < NE; ++e) { s_ptr[e*NC] = sqrt_unif; }
+                }
+                if (sq_row) {
+                    std::fill(sq_row, sq_row + NE, sqrt_unif);
                 }
                 if (m.use_stats) {
-                    ent_f -= (double) p * log((double) std::max(p, 1e-9f));
+                    ent_f += ent_unif;
                 }
-                for (int64_t rm = 0; rm < NR; ++rm) {
+                if (r_row) {
+                    std::memset(r_row, 0, (size_t) NE*sizeof(float));
+                }
+            } else {
+                const double inv_sum = 1.0 / std::max(sum, 1e-9);
+                sum_f += sum;
+                for (int64_t e = 0; e < NE; ++e) {
+                    const float v = row[e];
+                    if (v <= 0.0f) {
+                        b_ptr[e*NC] = log_eps;
+                        if (s_ptr)  { s_ptr[e*NC] = 0.0f; }
+                        if (sq_row) { sq_row[e]   = 0.0f; }
+                        if (r_row)  { r_row[e]    = 0.0f; }
+                    } else {
+                        const float p = (float) (v * inv_sum);
+                        b_ptr[e*NC] = logf(p + m.map_eps);
+                        if (need_sqrtp || r_row) {
+                            const float sp = sqrtf(p);
+                            if (s_ptr)  { s_ptr[e*NC] = sp; }
+                            if (sq_row) { sq_row[e]   = sp; }
+                            if (r_row)  { r_row[e]    = sp * inv_sqrt_nl; }
+                        }
+                        if (m.use_stats) {
+                            ent_f -= (double) p * (double) logf(std::max(p, 1e-9f));
+                        }
+                    }
+                }
+            }
+            if (rm_multi) {
+                for (int64_t rm = rm_first + 1; rm < NR; ++rm) {
                     if (m.route_maps[rm] == (int32_t) f) {
-                        m.route_in[rm*(NL*NE) + l*NE + e] = has_cnt ? (sqrtf(std::max(p_raw, 0.0f)) * inv_sqrt_nl) : 0.0f;
+                        std::memcpy(m.route_in.data() + rm*(NL*NE) + row_off, r_row, (size_t) NE*sizeof(float));
                     }
                 }
             }
@@ -542,18 +585,11 @@ bool llama_moe_predictor::predict(const std::vector<const float *> & maps, const
             const int64_t fa = m.overlap_pairs[2*k];
             const int64_t fb = m.overlap_pairs[2*k + 1];
             if (mean_mass[fa] > 0.0f && mean_mass[fb] > 0.0f) {
+                const float * sa = m.sqrtp_tmp.data() + fa*(NL*NE);
+                const float * sb = m.sqrtp_tmp.data() + fb*(NL*NE);
                 double bc = 0.0;
-                if (m.use_sqrtp) {
-                    for (int64_t idx = 0; idx < NL*NE; ++idx) {
-                        const int64_t base = idx*NC + NF;
-                        bc += (double) m.basis[base + fa] * (double) m.basis[base + fb];
-                    }
-                } else {
-                    const float * sa = m.sqrtp_tmp.data() + fa*(NL*NE);
-                    const float * sb = m.sqrtp_tmp.data() + fb*(NL*NE);
-                    for (int64_t idx = 0; idx < NL*NE; ++idx) {
-                        bc += (double) sa[idx] * (double) sb[idx];
-                    }
+                for (int64_t idx = 0; idx < NL*NE; ++idx) {
+                    bc += (double) sa[idx] * (double) sb[idx];
                 }
                 m.stats[off_ov + k] = (float) (bc / (double) NL);
             } else {
