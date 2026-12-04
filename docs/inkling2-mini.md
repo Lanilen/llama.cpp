@@ -83,8 +83,8 @@ llama-server -m Inkling-2-Mini-UD-Q4_K_XL.gguf --device Vulkan0 -ngl 99 -ot _exp
 `--load-mode none` pins the experts in RAM (about 15 GB more, prompts +15–27%); without the RAM for it, leave it out.
 The 8000 MiB cache leaves room for a minimal desktop on the card; with a full desktop session, lower it. The sections
 below explain each setting ([the cache, the predictor](#a-612-gb-nvidia-gpu-14600kf--rtx-4070-ti),
-[released prompts](#released-prompts-and-the-drafter-on-the-rtx-4070-ti)); the
-[RX 480's setup](#released-prompts-and-the-drafter-on-the-rx-480) has not been measured with the sampled exit yet.
+[released prompts](#released-prompts-and-the-drafter-on-the-rtx-4070-ti), and the
+[RX 480's setup](#released-prompts-and-the-drafter-on-the-rx-480)).
 
 The two everyday requests through these commands (answers in tokens a second, review / notes; at temperature 1.0 the
 medians of ten passes):
@@ -587,11 +587,33 @@ verifies every drafted token over its whole vocabulary, so the answers are the m
   to 5e-10 on 7,603 live decisions. A named exit model takes precedence over `--spec-draft-p-min`: the exit decides
   greedy drafts and the sampled exit sampled ones, so `p-min` stops only sampled drafts without a model of their own,
   and the server warns when it is given and unused.
+- **Draft Kit v2 cumulative-survival exits (`inkling2-exit-v2.txt`, `inkling2-exit-sampled-v2.txt`):** `v1` evaluated
+  each position `j >= 1` conditionally (`p_j < 0.5`), ignoring how likely token 1 (`j = 0`) was to land, and
+  `exit-sampled-v1` never saw the drawn token's own probability `q_drawn` (on 38% of sampled positions the draw is not
+  top-1). `v2` auto-detects `35`-feature greedy and `42`-feature sampled models (`default` survival threshold `0.38`),
+  predicts conditional acceptance at every position including `j = 0`, and stops when cumulative survival
+  `S_j = prod_{i=0..j} p_i` falls below the threshold. For sampled drafts, `42`-feature models add `q_drawn`,
+  `q_drawn / p0`, `log(q_drawn)`, `rank_drawn`, and prefix `q_drawn` summaries (76.8% of total split gain) trained with
+  survival weights `W_j = prod_{i<j} min(1, p_i / q_i)` on 746 requests (73,047 steps / 511,329 rows; 5-fold OOF soft
+  log loss `0.4878` vs `v1`'s `0.544`, C++ parity `max err <= 5.0e-10`). Optional `--spec-draft-exit-first-threshold[-sampled]`
+  (default `0.0`) drops the whole draft (`L = 0`) when `S_0 < P`. Live gains over `v1` (`cap 4, L >= 1, th = 0.38`
+  except where noted):
+  - `1920X + R9700`: `temp = 0` 35 prompts `86.16 → 87.61 tok/s` (+1.68%, +1.66% on 29/35 identical hashes), everyday
+    `review` `87.21 → 88.04` (+0.95%, same hash) and `notes` `92.00 → 93.66` (+1.80%, same hash); `temp = 1.0` 35
+    prompts `+1.06% / +1.32%` (4/4 rounds won), everyday (10 passes/arm) `review` `79.39 → 82.16` (**+3.48% med /
+    +4.68% mean**) and `notes` `81.69 → 85.12 tok/s` (**+4.20% med / +4.12% mean**).
+  - `14600KF + RTX 4070 Ti` (8000 MiB hot spare, minimal desktop): `temp = 0` (`cap 5, L >= 0, f = 0.40`) `review`
+    `53.27 → 54.45` (+2.20%), `notes` `53.73 → 55.31` (+2.93%), `code` `53.96 → 54.53` (+1.06%); `temp = 1.0` (10
+    passes/arm, `cap 4, L >= 1, th = 0.42`) `review` `46.73 → 48.32` (**+3.39% med**) and `notes` `50.94 → 52.50`
+    (**+3.06% mean**).
+  - `1920X + RX 480` (5000 MiB hot spare, quiet CPU): `temp = 0` `notes` `21.87 → 22.27` (+1.81%) / `22.30` (`f = 0.34`,
+    +1.99%), `review` verify step `157.1 → 141.6 ms` (−9.9%); `temp = 1.0` (6 passes/arm) `review` `19.91 → 20.54`
+    (**+3.16% med**) and `notes` `19.18 → 19.75 tok/s` (**+3.00% med / +3.3% mean**).
 
 Checks: `LLAMA_MOD_CHECK=1` reads the dictionary's slots back after each change and compares them with the host's map;
 `LLAMA_MOD_FULL_LOGITS=1` scatters the drafter's logits to the whole vocabulary as before the slot sampler;
-`LLAMA_SPEC_EXIT_LOG=FILE` writes each exit decision's 33 inputs and probability and `LLAMA_SPEC_CAP_LOG=FILE` each cap's 19 (the kit's
-`inkling2-exit-v1-check.txt` has rows to check an implementation of the exit against).
+`LLAMA_SPEC_EXIT_LOG=FILE` writes each exit decision's inputs (33 for `v1`, 35 or 42 for `v2`) and probability and `LLAMA_SPEC_CAP_LOG=FILE` each cap's 19 (the kit's
+`inkling2-exit-v2-check.txt` / `inkling2-exit-sampled-v2-check.txt` have rows to check an implementation of the exit against).
 
 The everyday requests at temperature 0, answers in tokens a second (no drafter / the shipped drafter, 4 drafts, no stop /
 with the kit and `-bs`):

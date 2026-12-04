@@ -253,17 +253,22 @@ target verifies every drafted token over its whole vocabulary.
   whole token families (clusters of the output head's rows, `--spec-draft-dict-family-slots`) that an answer token
   outside the dictionary loads, the least recently used out. The drafter's output head and Markov head compute only
   those rows, its chain and its sampler run over the dictionary's slots, and the drafter's time halves.
-- **A learned exit** (`--spec-draft-exit-model FILE`, `--spec-draft-exit-threshold P`): a LightGBM model of whether a
-  drafted token will be accepted, from the drafter's candidates, the token's kind and how the request has gone, stops a
-  draft before the first token it predicts rejected, in place of `--spec-draft-p-min`. The first token is kept.
-  `common/lgbm-tiny.h` evaluates the model's text file.
+- **A learned exit** (`--spec-draft-exit-model FILE`, `--spec-draft-exit-threshold P`, optional
+  `--spec-draft-exit-first-threshold P`): a LightGBM model of whether a drafted token will be accepted, from the
+  drafter's candidates, the token's kind and how the request has gone, stops a draft before a low-probability position
+  in place of `--spec-draft-p-min`. `common/lgbm-tiny.h` evaluates the model's text file and auto-detects `v1` (33
+  features, conditional threshold default `0.50`) vs `v2` (35 greedy / 42 sampled features, cumulative survival
+  `S_j = prod_{i<=j} p_i`, default threshold `0.38`). The first token is kept by default (`first-threshold 0.0`); setting
+  `--spec-draft-exit-first-threshold[-sampled] P` drops the whole draft (`L = 0`) when `S_0 < P`.
 - **Sampled drafts** (`--spec-draft-sampling {greedy,probabilistic}`): at a temperature above 0 the drafter samples
   its tokens and the target verifies them by rejection sampling. The default for DSpark with `-bs` and a stop for
   sampled drafts (an exit trained on them, `--spec-draft-exit-model-sampled FILE` with
   `--spec-draft-exit-threshold-sampled P`, or `--spec-draft-p-min` above 0), else greedy; without a stop every sampled
-  draft runs to `--spec-draft-n-max`. On the 1920X + R9700 at temperature 1.0 the everyday requests run 8.0% / 2.6%
-  faster than with greedy drafts, and the sampled exit adds 1.2% / 3.4% over the 0.8 stop. A named exit model takes
-  precedence over `--spec-draft-p-min` (the server warns when `p-min` is given and unused).
+  draft runs to `--spec-draft-n-max`. `v2` sampled exits (`42` features) add the drawn token's exact draft probability
+  `q_drawn`, `q_drawn / p0`, `rank_drawn`, and prefix `q_drawn` summaries trained with survival weighting
+  `W_j = prod_{i<j} min(1, p_i/q_i)`, adding **+3.0–4.2%** over `v1` on the everyday requests at `temp = 1.0` across
+  `1920X + R9700` (+3.5% / +4.2%), `14600KF + RTX 4070 Ti` (+3.4% / +3.1% mean), and `1920X + RX 480` (+3.2% / +3.0%).
+  A named exit model takes precedence over `--spec-draft-p-min` (the server warns when `p-min` is given and unused).
 - **A learned cap** (`--spec-draft-cap-model`, `--spec-draft-cap-delta`) sets each step's length from the request's
   history; it lost live and is off by default. So did extending a confident draft by a second pass of its block
   (`--spec-draft-extend`, `--spec-draft-extend-gate`) and an entry gate that skips the drafter

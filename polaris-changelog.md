@@ -3,6 +3,58 @@
 What changed in the fork's `polaris` branch at each landing and each upstream merge, with the measurements that
 accepted it, newest first. [FORK.md](FORK.md) describes the fork as it is; this file is its history.
 
+## 2026-12-04: Draft Kit v2 cumulative-survival exit
+
+`polaris` `2a34d9fa7` → `759c7f146` (`draftkit-v2` `ded45394a`, plus this docs commit). Upgrades DSpark's learned exit
+in `common/{common.h,arg.cpp,speculative.cpp}` to cumulative-survival stopping while preserving 100% backward
+compatibility with `v1` 33-feature exit models:
+
+- **Cumulative survival (`v2`):** Auto-detects `v1` (`33` features, conditional threshold default `0.50`) vs `v2`
+  (`35` greedy / `42` sampled features, default survival threshold `0.38` unless overridden). `v2` predicts conditional
+  acceptance at every position including `j = 0` and accumulates `S_j = prod_{i=0..j} p_i`, cutting wasted `pos >= 2`
+  drafts whenever token 1 is unlikely to land.
+- **Drawn-token features for sampled drafts (`42` features):** Extracts the drawn token's exact draft probability
+  `q_drawn`, `q_drawn / p0`, `log(q_drawn)`, `rank_drawn`, and prefix `q_drawn` summaries directly from `h_nextn` in
+  `read_block` (accounting for `76.8%` of split gain on `inkling2-exit-sampled-v2.txt`).
+- **Survival-weighted sampled training (`oracle6`, 746 requests / 73,047 steps / 511,329 rows):** Weights position `j` by
+  `W_j = prod_{i<j} a_i` (`a_i = min(1, p_i / q_i)`), removing post-rejection prefix pollution. 5-fold OOF soft log loss
+  drops from `0.544` (`exit-sampled-v1`) to **`0.4878`** (`j >= 1`) / `0.4960` (`j = 0`), calibrated within
+  `0.001–0.003` across all positions.
+- **Optional token-1 drop (`--spec-draft-exit-first-threshold[-sampled] P`, default `0.0`):** Drops the whole draft
+  (`L = 0`) when `S_0 < P`. Kept off by default so `L >= 1` (`th = 0.38`) is a zero-regression win across all cards;
+  available as an opt-in knob for steeper verify curves (e.g. `14600KF + RTX 4070 Ti` at `temp = 0`).
+- **O(1) fence scan:** Replaces the per-step `O(L)` `text.find("```")` rescan in `hist_update` with incremental
+  `fence_count` / `fence_scan` tracking.
+
+**Verification & live measurements (`v2` vs `v1` baseline, C++ `lgbm_tiny` parity `max err <= 5.0e-10` on 2,000 rows each):**
+- **Backward compatibility:** `exit-v1` matched prior `polaris` **35/35** on both answer hashes and draft counts at
+  `temp = 0` (`86.07` vs `86.16 tok/s`).
+- **`1920X + R9700` (UD-Q4_K_XL whole, `cap 4, L>=1, th=0.38`):**
+  - `temp = 0`, 35 prompts: `86.16 →` **`87.61 tok/s` (+1.68%; +1.66% on 29/35 identical hashes)**, `ms/step`
+    `25.47 → 24.64`, `dr/step` `1.97 → 1.75`, draft acc `60.8% → 66.2%`.
+  - `temp = 0`, everyday (`review` / `notes`, same hashes): `87.21 →` **`88.04`** (**+0.95%**, `ms/step −2.7%`) /
+    `92.00 →` **`93.66 tok/s`** (**+1.80%**, `ms/step −3.5%`).
+  - `temp = 1.0`, 35 prompts (4 interleaved rounds across both R9700s): `79.05 → 79.88` (**+1.06%**) and
+    `79.74 → 80.80` (**+1.32%**), winning **4/4 rounds**.
+  - `temp = 1.0`, everyday (10 passes/arm): `review` `79.39 →` **`82.16 tok/s`** (**+3.48% med / +4.68% mean**, acc
+    `64.5% → 68.4%`), `notes` `81.69 →` **`85.12 tok/s`** (**+4.20% med / +4.12% mean**, acc `67.6% → 70.8%`).
+- **`14600KF + RTX 4070 Ti` (8000 MiB hot spare, predictor v5, minimal desktop):**
+  - `temp = 0`, everyday (`cap 5, L>=0, f=0.40`): `review` `53.27 →` **`54.45`** (**+2.20%**), `notes` `53.73 →`
+    **`55.31`** (**+2.93%**), `code` `53.96 →` **`54.53 tok/s`** (**+1.06%**); `ms/step −4.2% to −5.2%`
+    (`cap 4 L>=1` cut `ms/step` `−2.1% to −6.4%`).
+  - `temp = 1.0`, everyday (10 passes/arm, `cap 4, L>=1, th=0.42`): `review` `46.73 →` **`48.32 tok/s`** (**+3.39% med**,
+    acc `64.8% → 69.5%`), `notes` `50.94 →` **`52.50 mean`** (**+3.06% mean**, acc `68.4% → 75.0%`).
+- **`1920X + RX 480` (8 GB Polaris, 5000 MiB hot spare, predictor v5, quiet CPU):**
+  - `temp = 0`, everyday (4 passes/arm, `cap 4, th=0.38`): `notes` `21.87 →` **`22.27`** (`L>=1`, **+1.81%**, `ms/step −2.5%`) /
+    **`22.30`** (`L>=0 f=0.34`, **+1.99%**, `ms/step −3.0%`); `review` (different temp-0 hash) `ms/step`
+    `157.05 →` **`141.55 ms`** (**−9.9%**).
+  - `temp = 1.0`, everyday (6 passes/arm, 746-req `exit-sampled-v2`, `cap 4, L>=1, th=0.38`): `review` `19.91 →`
+    **`20.54 tok/s`** (**+3.16% med**, acc `80.0% → 82.5%`), `notes` `19.18 →` **`19.75 tok/s`** (**+3.00% med /
+    +3.3% mean**, acc `75.1% → 78.4%`).
+- **Tried and not kept:** Lossless draft temperature scaling (`tau != 1.0`) and candidate tail truncation
+  (`n_cand = 16/32/128` vs `64`) at `temp = 1.0` on `1920X + R9700`: flattening (`tau > 1.0`) lost `−1.5% to −6.8%`,
+  sharpening (`0.75–0.90`) was flat to `−0.8%` live, and `n_cand = 16/32` lost `−3.2%`.
+
 ## 2026-12-03: MoE expert predictor version 2 architecture
 
 `polaris` `84feccdb5` → `f1edc6812` (plus this docs commit). Adds `moe_predictor.version 2` support in
