@@ -1529,9 +1529,12 @@ struct common_speculative_impl_draft_dspark final : public common_speculative_im
         return p;
     }
     bool      exit_on = false;
+    int64_t   n_exit_drop0 = 0;
     struct exit_hist {
         std::vector<int> acc;            // the drafts accepted at each step of the request
         std::string      text;           // the request's committed text after its first token
+        size_t           fence_count = 0; // count of ``` seen up to fence_scan (O(1) amortized per step)
+        size_t           fence_scan  = 0;
         float            p1_last = 0.9f; // the last draft's first top-1 probability
         size_t           last_total = 0; // the committed tokens (prompt + the last one) at the last draft, 0: none yet
         bool             skipped = false; // the entry gate skipped the last step's draft: its acceptance is unobserved
@@ -1572,11 +1575,14 @@ struct common_speculative_impl_draft_dspark final : public common_speculative_im
         h[3] = *std::min_element(a.end() - std::min<size_t>(3, a.size()), a.end());
         h[4] = h[5] = h[6] = h[7] = 0.0; // the target's confidence, not available at draft time (zeros, as in training)
         h[8] = eh.p1_last;
-        size_t fences = 0;
-        for (size_t pos = eh.text.find("```"); pos != std::string::npos; pos = eh.text.find("```", pos + 3)) {
-            ++fences;
+        for (size_t pos = eh.text.find("```", eh.fence_scan); pos != std::string::npos; pos = eh.text.find("```", eh.fence_scan)) {
+            ++eh.fence_count;
+            eh.fence_scan = pos + 3;
         }
-        h[9] = (double) (fences % 2);
+        if (eh.text.size() > eh.fence_scan + 2) {
+            eh.fence_scan = eh.text.size() - 2;
+        }
+        h[9] = (double) (eh.fence_count % 2);
         const std::string last = exit_tail(eh.text, 200);
         const size_t nl = last.rfind('\n');
         h[10] = (double) std::min<size_t>(200, nl == std::string::npos ? exit_chars(last) : exit_chars(last.substr(nl + 1)));
@@ -1585,11 +1591,15 @@ struct common_speculative_impl_draft_dspark final : public common_speculative_im
 
     // a text's kind, as predictors2.kind on Python strings: newline, leading space, a digit, a letter, punctuation (not
     // alphanumeric, not space), its characters; an invalid UTF-8 byte is one replacement character (punctuation)
-    // the learned exit at drafted position j (0-based) from the position's candidate logits, sorted largest first
-    // (predictors2.pos_feats): fills ex[0..14] and returns true when the draft stops before token id; otherwise
-    // records the top candidate's p in ex_top1. Greedy drafts draft the top candidate, sampled drafts the drawn one.
-    bool exit_stop(double * ex, const std::vector<double> & l, std::vector<double> & ex_top1, int32_t j, llama_token id,
-                   llama_pos pos0, double * q_out = nullptr, bool sampled = false) {
+    // the learned exit at drafted position j (0-based) from the position's candidate logits, sorted largest first:
+    //   v1 (33 features): conditional model on j >= 1; stops before j when q < exit_th
+    //   v2 (35 greedy / 42 sampled): unified conditional model on j >= 0; accumulates cumulative survival
+    //     S_j = prod_{i=0..j} p_i; drops whole draft at j=0 if exit_th_first > 0 and S_0 < exit_th_first;
+    //     stops before j >= 1 when S_j < exit_th
+    bool exit_stop(double * ex, const std::vector<double> & l, std::vector<double> & ex_top1,
+                   std::vector<double> & ex_q_drawn, int32_t j, llama_token id,
+                   llama_pos pos0, double & p_all_io, bool sampled = false,
+                   double q_drawn = -1.0, double rank_drawn = 0.0) {
         double z = 0.0;
         for (double v : l) {
             z += std::exp(v - l[0]);
@@ -1599,36 +1609,85 @@ struct common_speculative_impl_draft_dspark final : public common_speculative_im
             const double q = std::exp(v - l[0]) / z;
             ent -= q > 0.0 ? q * std::log(q) : 0.0;
         }
-        const double p0 = 1.0 / z, p1 = l.size() > 1 ? std::exp(l[1] - l[0]) / z : 0.0;
-        if (exit_on && j >= 1) {
-            double mn = 1.0, lp = 0.0;
-            for (double q : ex_top1) {
-                mn = std::min(mn, q);
-                lp += std::log(std::max(q, 1e-6));
+        const double p0 = 1.0 / z;
+        const double p1 = l.size() > 1 ? std::exp(l[1] - l[0]) / z : 0.0;
+        const double p2 = l.size() > 2 ? std::exp(l[2] - l[0]) / z : 0.0;
+        const double qd = q_drawn >= 0.0 ? q_drawn : p0;
+
+        const bool own   = sampled && exit_sampled_on;
+        const auto & mdl = own ? exit_model_sampled : exit_model;
+        const bool is_v2 = exit_on && mdl.n_features >= 35;
+
+        if (exit_on && (is_v2 || j >= 1)) {
+            double mn = 1.0, lp = 0.0, pr = 1.0;
+            if (!ex_top1.empty()) {
+                for (double q : ex_top1) {
+                    mn = std::min(mn, q);
+                    lp += std::log(std::max(q, 1e-6));
+                }
+                pr = ex_top1.back();
             }
             ex[0] = p0; ex[1] = p0 - p1; ex[2] = ent; ex[3] = l[0]; ex[4] = l.size() > 1 ? l[0] - l[1] : 10.0;
-            ex[5] = mn; ex[6] = lp; ex[7] = ex_top1.back(); ex[8] = j;
+            ex[5] = mn; ex[6] = lp; ex[7] = pr; ex[8] = j;
             exit_kind(common_token_to_piece(params.ctx_dft, id), ex + 9);
-            const bool   own = sampled && exit_sampled_on;
-            const double q   = own ? exit_model_sampled.predict(ex) : exit_model.predict(ex);
-            if (q_out) {
-                *q_out = q;
+            ex[33] = l.size() > 1 ? l[0] - l.back() : 10.0;
+            ex[34] = p2;
+
+            if (mdl.n_features >= 42) {
+                double qmn = 1.0, qlp = 0.0, qpr = 1.0;
+                if (!ex_q_drawn.empty()) {
+                    for (double q : ex_q_drawn) {
+                        qmn = std::min(qmn, q);
+                        qlp += std::log(std::max(q, 1e-6));
+                    }
+                    qpr = ex_q_drawn.back();
+                }
+                ex[35] = qd;
+                ex[36] = qd / std::max(p0, 1e-6);
+                ex[37] = std::log(std::max(qd, 1e-6));
+                ex[38] = rank_drawn;
+                ex[39] = qmn;
+                ex[40] = qlp;
+                ex[41] = qpr;
             }
-            // DIAG: LLAMA_SPEC_EXIT_LOG=FILE, a line a decision (pos0, j, the 33 inputs, the probability)
+
+            const double q = mdl.predict(ex);
+            const double surv = is_v2 ? p_all_io * q : q;
+            // DIAG: LLAMA_SPEC_EXIT_LOG=FILE
             static FILE * exit_log = [] { const char * f = getenv("LLAMA_SPEC_EXIT_LOG"); return f ? fopen(f, "a") : nullptr; }();
             if (exit_log) {
                 fprintf(exit_log, "%d %d", (int) pos0, j);
-                for (int k = 0; k < 33; ++k) {
+                for (int k = 0; k < mdl.n_features; ++k) {
                     fprintf(exit_log, " %.9g", ex[k]);
                 }
                 fprintf(exit_log, " %.9g\n", q);
                 fflush(exit_log);
             }
-            if (q < (own ? params.exit_th_sampled : params.exit_th)) {
-                return true;
+            if (is_v2) {
+                if (j == 0) {
+                    const float th0 = own ? params.exit_th_first_sampled : params.exit_th_first;
+                    if (th0 > 0.0f && surv < th0) {
+                        ex_top1.push_back(p0);
+                        ex_q_drawn.push_back(qd);
+                        n_exit_drop0++;
+                        return true;
+                    }
+                } else {
+                    const float th = own ? params.exit_th_sampled : params.exit_th;
+                    if (surv < th) {
+                        return true;
+                    }
+                }
+                p_all_io = surv;
+            } else {
+                if (q < (own ? params.exit_th_sampled : params.exit_th)) {
+                    return true;
+                }
+                p_all_io *= q;
             }
         }
         ex_top1.push_back(p0);
+        ex_q_drawn.push_back(qd);
         return false;
     }
 
@@ -1804,24 +1863,38 @@ struct common_speculative_impl_draft_dspark final : public common_speculative_im
 
         if (!this->params.exit_model.empty()) {
             std::string err;
-            if (!exit_model.load(this->params.exit_model, err) || exit_model.n_features != 33 || !exit_model.sigmoid) {
+            const bool ok_m = exit_model.load(this->params.exit_model, err) && exit_model.sigmoid &&
+                              (exit_model.n_features == 33 || exit_model.n_features == 35);
+            if (!ok_m) {
                 throw std::runtime_error("--spec-draft-exit-model " + this->params.exit_model + ": " +
-                        (err.empty() ? "not a binary model of the 33 exit inputs" : err));
+                        (err.empty() ? "not a binary model of 33 (v1) or 35 (v2) exit inputs" : err));
+            }
+            if (exit_model.n_features >= 35 && !this->params.exit_th_set) {
+                this->params.exit_th = 0.38f;
             }
             exit_on = true;
             if (!this->params.exit_model_sampled.empty()) {
-                if (!exit_model_sampled.load(this->params.exit_model_sampled, err) || exit_model_sampled.n_features != 33 || !exit_model_sampled.sigmoid) {
+                const bool ok_s = exit_model_sampled.load(this->params.exit_model_sampled, err) && exit_model_sampled.sigmoid &&
+                                  (exit_model_sampled.n_features == 33 || exit_model_sampled.n_features == 35 || exit_model_sampled.n_features == 42);
+                if (!ok_s) {
                     throw std::runtime_error("--spec-draft-exit-model-sampled " + this->params.exit_model_sampled + ": " +
-                            (err.empty() ? "not a binary model of the 33 exit inputs" : err));
+                            (err.empty() ? "not a binary model of 33 (v1), 35, or 42 (v2) exit inputs" : err));
+                }
+                if (exit_model_sampled.n_features >= 35 && !this->params.exit_th_sampled_set) {
+                    this->params.exit_th_sampled = 0.38f;
                 }
                 exit_sampled_on = true;
-                LOG_INF("%s: - exit model for sampled drafts %s: %zu trees, threshold %.2f\n", __func__,
-                        this->params.exit_model_sampled.c_str(), exit_model_sampled.trees.size(), (double) this->params.exit_th_sampled);
+                LOG_INF("%s: - exit model for sampled drafts %s: %zu trees, %d features (%s), threshold %.2f (first %.2f)\n", __func__,
+                        this->params.exit_model_sampled.c_str(), exit_model_sampled.trees.size(), exit_model_sampled.n_features,
+                        exit_model_sampled.n_features >= 35 ? "v2 survival" : "v1 cond",
+                        (double) this->params.exit_th_sampled, (double) this->params.exit_th_first_sampled);
             }
             exit_h.assign(n_seq, exit_hist());
             hist_x.assign(n_seq, {});
-            LOG_INF("%s: - exit model %s: %zu trees, a draft stops before a later position whose probability is below %.2f\n", __func__,
-                    this->params.exit_model.c_str(), exit_model.trees.size(), (double) this->params.exit_th);
+            LOG_INF("%s: - exit model %s: %zu trees, %d features (%s), threshold %.2f (first %.2f)\n", __func__,
+                    this->params.exit_model.c_str(), exit_model.trees.size(), exit_model.n_features,
+                    exit_model.n_features >= 35 ? "v2 survival" : "v1 cond",
+                    (double) this->params.exit_th, (double) this->params.exit_th_first);
         }
 
         if (!this->params.cap_model.empty()) {
@@ -2144,10 +2217,11 @@ private:
         bool                on      = false;
         bool                sampled = false;
         bool                stopped = false; // the exit (or p-min, or the confidence head) cut the draft
-        double              ex[33]  = {};
+        double              ex[42]  = {};
         std::vector<double> ex_top1;
+        std::vector<double> ex_q_drawn;
         exit_hist *         eh      = nullptr;
-        double              p_all   = 1.0;   // the product of the exit's probabilities at the kept positions
+        double              p_all   = 1.0;   // cumulative survival prod_{i<=j} p_i (v2) or prod_{1<=i<=j} p_i (v1)
         bool                exit_used = false; // the exit decided the draft's positions (p_all means something)
     };
 
@@ -2168,6 +2242,7 @@ private:
             for (int32_t i = i_from; i < i_to; ++i) {
                 const float * row = draws + (size_t) (beg + i) * n_embd_dec;
                 const int32_t n_cand = (int32_t) row[1];
+                const llama_token drawn_tok = (llama_token) row[0];
 
                 // without a confidence head: after the first token, stop where the most likely candidate (the
                 // first, sorted) is below p_min, unless an exit trained on sampled drafts decides (the greedy one's
@@ -2179,15 +2254,22 @@ private:
                 }
                 if (use_exit) {
                     r.exit_used = true;
-                    // the exit's inputs as on a greedy draft: the top 10 candidates' logits (the row's last n_cand
-                    // values, sorted), the drawn token's kind
+                    // the exit's inputs: top 10 raw logits (sorted) + drawn token's exact q and rank in top-n_cand
                     std::vector<double> l(row + 2 + 2 * n_cand, row + 2 + 2 * n_cand + std::min<int32_t>(10, n_cand));
-                    double q = 1.0;
-                    if (exit_stop(r.ex, l, r.ex_top1, (int32_t) result.size(), (llama_token) row[0], dp.pos0, &q, true)) {
+                    double q_drawn = 0.0;
+                    int32_t rank = n_cand;
+                    for (int32_t k = 0; k < n_cand; ++k) {
+                        if ((llama_token) row[2 + k] == drawn_tok) {
+                            q_drawn = (double) row[2 + n_cand + k];
+                            rank = k;
+                            break;
+                        }
+                    }
+                    if (exit_stop(r.ex, l, r.ex_top1, r.ex_q_drawn, (int32_t) result.size(), drawn_tok, dp.pos0,
+                                  r.p_all, true, q_drawn, (double) rank)) {
                         r.stopped = true;
                         break;
                     }
-                    r.p_all *= q;
                 }
 
                 auto & q = dp.result_q->emplace_back();
@@ -2196,7 +2278,7 @@ private:
                     const float p = row[2 + n_cand + k];
                     q.push_back({ (llama_token) row[2 + k], std::log(p), p });
                 }
-                result.push_back((llama_token) row[0]);
+                result.push_back(drawn_tok);
             }
             return;
         }
@@ -2235,13 +2317,11 @@ private:
                     l[k] = cur_p->data[k].logit;
                 }
                 std::sort(l.begin(), l.end(), std::greater<double>());
-                double q = 1.0;
                 r.exit_used = exit_on;
-                if (exit_stop(r.ex, l, r.ex_top1, (int32_t) result.size(), id, dp.pos0, &q)) {
+                if (exit_stop(r.ex, l, r.ex_top1, r.ex_q_drawn, (int32_t) result.size(), id, dp.pos0, r.p_all, false)) {
                     r.stopped = true;
                     break;
                 }
-                r.p_all *= q;
             }
 
             if (stop_top1 && !result.empty()) {
@@ -2361,6 +2441,9 @@ public:
         }
         if (gate_on) {
             LOG_INF("%s: --spec-draft-gate: %" PRId64 " of %" PRId64 " steps skipped the drafter\n", __func__, n_gate_skips, n_gate_steps);
+        }
+        if (n_exit_drop0 > 0) {
+            LOG_INF("%s: exit v2 dropped token 1 (L=0) on %" PRId64 " steps\n", __func__, n_exit_drop0);
         }
     }
 };
