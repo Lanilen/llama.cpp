@@ -4503,11 +4503,19 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
     ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_SPEC_DRAFT_CAP_DELTA"));
     add_opt(common_arg(
         {"--spec-draft-exit-threshold"}, "P",
-        string_format("with --spec-draft-exit-model: stop a draft before the first later position whose probability is below P (default: %.2f)", (double) params.speculative.draft.exit_th),
+        string_format("with --spec-draft-exit-model: stop a draft before the first later position whose probability is below P (default: %.2f for v1, 0.38 for v2 survival)", (double) params.speculative.draft.exit_th),
         [](common_params & params, const std::string & value) {
             params.speculative.draft.exit_th = std::stof(value);
+            params.speculative.draft.exit_th_set = true;
         }
     ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_SPEC_DRAFT_EXIT_THRESHOLD"));
+    add_opt(common_arg(
+        {"--spec-draft-exit-first-threshold"}, "P",
+        "with a v2 --spec-draft-exit-model: drop the whole draft (verify 0 drafts) when P(token 1 accepted) < P (default: 0.0, always keep token 1)",
+        [](common_params & params, const std::string & value) {
+            params.speculative.draft.exit_th_first = std::stof(value);
+        }
+    ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_SPEC_DRAFT_EXIT_FIRST_THRESHOLD"));
     add_opt(common_arg(
         {"--spec-draft-exit-model-sampled"}, "FNAME",
         "DSpark with --spec-draft-exit-model: the exit model for sampled drafts (--spec-draft-sampling probabilistic at a "
@@ -4518,11 +4526,19 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
     ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_SPEC_DRAFT_EXIT_MODEL_SAMPLED"));
     add_opt(common_arg(
         {"--spec-draft-exit-threshold-sampled"}, "P",
-        string_format("with --spec-draft-exit-model-sampled: its threshold (default: %.2f)", (double) params.speculative.draft.exit_th_sampled),
+        string_format("with --spec-draft-exit-model-sampled: its threshold (default: %.2f for v1, 0.38 for v2 survival)", (double) params.speculative.draft.exit_th_sampled),
         [](common_params & params, const std::string & value) {
             params.speculative.draft.exit_th_sampled = std::stof(value);
+            params.speculative.draft.exit_th_sampled_set = true;
         }
     ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_SPEC_DRAFT_EXIT_THRESHOLD_SAMPLED"));
+    add_opt(common_arg(
+        {"--spec-draft-exit-first-threshold-sampled"}, "P",
+        "with a v2 --spec-draft-exit-model-sampled: drop the whole sampled draft when P(token 1 accepted) < P (default: 0.0, always keep token 1)",
+        [](common_params & params, const std::string & value) {
+            params.speculative.draft.exit_th_first_sampled = std::stof(value);
+        }
+    ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_SPEC_DRAFT_EXIT_FIRST_THRESHOLD_SAMPLED"));
     add_opt(common_arg(
         {"--spec-draft-gate"}, "PREFIX",
         "DSpark: an entry gate, PREFIX.bin (the target's taps' and the anchor's projections) + PREFIX.txt (a LightGBM model): "
