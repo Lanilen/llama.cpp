@@ -2495,6 +2495,10 @@ llm_graph_result * llama_context::process_ubatch_loop_phase(
         return nullptr;
     }
 
+    if (loop_state_cur.phase != LLAMA_LOOP_PHASE_CODA) {
+        ggml_backend_sched_synchronize(sched_cur);
+    }
+
     ret = GGML_STATUS_SUCCESS;
     return res;
 }
