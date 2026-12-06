@@ -2890,6 +2890,20 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_env("LLAMA_ARG_MOE_CACHE_PREDICTOR_DEVICE"));
     add_opt(common_arg(
+        {"--pantheon"}, "FNAME",
+        "Pantheon + Delphi metacognitive supervision sidecar GGUF (general.architecture = pantheon)",
+        [](common_params & params, const std::string & value) {
+            params.pantheon_path = value;
+        }
+    ).set_env("LLAMA_ARG_PANTHEON"));
+    add_opt(common_arg(
+        {"--pantheon-effort"}, "LEVEL",
+        "Pantheon Delphi thinking-effort level: off, low, medium (default), high",
+        [](common_params & params, const std::string & value) {
+            params.pantheon_effort = value;
+        }
+    ).set_env("LLAMA_ARG_PANTHEON_EFFORT"));
+    add_opt(common_arg(
         {"--moe-cache-predictor-start"}, "FNAME",
         "with --moe-cache-predictor: a start predictor file (role start) that predicts from the counts and the turn's "
         "text (the mean of the model's token embeddings) before a turn's prompt runs, so its experts upload while the "

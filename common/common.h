@@ -662,6 +662,10 @@ struct common_params {
     int32_t moe_cache_jit = 0;              // hot spare mode: ubatches above 32 tokens upload the missing experts this many tokens select, per layer, 0 = none
     float moe_cache_cpu_share = 0.0f; // lru mode: share of the MoE cache misses computed on the CPU instead of uploaded
 
+    // Pantheon + Delphi metacognitive supervision sidecar (general.architecture = "pantheon")
+    std::string pantheon_path;            // path to Pantheon + Delphi GGUF sidecar
+    std::string pantheon_effort = "medium"; // off | low | medium | high
+
     common_conversation_mode conversation_mode = COMMON_CONVERSATION_MODE_AUTO;
 
     // multimodal models (see tools/mtmd)
