@@ -1814,6 +1814,8 @@ llm_graph_context::llm_graph_context(const llm_graph_params & params) :
     mctx             (params.mctx),
     cross            (params.cross),
     moe_cache        (params.moe_cache),
+    loop             (params.loop),
+    loop_state       (params.loop_state),
     hdmd             (model.hdmd.rot.empty() ? nullptr : &model.hdmd),
     layer_inp_dev    (params.layer_inp_dev),
     layer_inp_src    (params.layer_inp_src),
@@ -1953,6 +1955,10 @@ ggml_tensor * llm_graph_context::build_lora_mm(
         res = ggml_add(ctx0, res, ab_cur);
     }
 
+    if (loop != nullptr) {
+        res = loop->build_lora_delta(ctx0, w, cur, res, loop_state);
+    }
+
     return res;
 }
 
@@ -2065,6 +2071,10 @@ ggml_tensor * llm_graph_context::build_lora_mm_id(
 
         ab_cur = ggml_scale(ctx0, ab_cur, scale);
         res = ggml_add(ctx0, res, ab_cur);
+    }
+
+    if (loop != nullptr) {
+        res = loop->build_lora_delta(ctx0, w, cur, res, loop_state);
     }
 
     return res;

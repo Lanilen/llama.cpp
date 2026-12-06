@@ -153,9 +153,26 @@ llama_model_qwen35::graph::graph(const llm_graph_params & params) :
     ggml_tensor * cur;
     ggml_tensor * inpL;
 
-    inpL = build_inp_embd(model.tok_embd);
+    const bool use_loop = (loop != nullptr && loop_state.phase != LLAMA_LOOP_PHASE_FULL);
+    const int  il_start = !use_loop ? 0 :
+                          (loop_state.phase == LLAMA_LOOP_PHASE_PRELUDE_AND_P0 ? 0 :
+                           loop_state.phase == LLAMA_LOOP_PHASE_CORE_PASS      ? loop->core_start() :
+                                                                                 loop->core_end());
+    const int  il_end   = !use_loop ? (int) n_layer :
+                          (loop_state.phase == LLAMA_LOOP_PHASE_CODA           ? (int) n_layer :
+                                                                                 loop->core_end());
 
-    cb(inpL, "model.input_embed", -1);
+    if (!use_loop || loop_state.phase == LLAMA_LOOP_PHASE_PRELUDE_AND_P0) {
+        inpL = build_inp_embd(model.tok_embd);
+        cb(inpL, "model.input_embed", -1);
+    } else if (loop_state.phase == LLAMA_LOOP_PHASE_CORE_PASS) {
+        GGML_ASSERT(loop_state.anchor != nullptr && loop_state.m_prev != nullptr);
+        inpL = loop->build_workspace_entry(ctx0, loop_state.m_prev, loop_state.anchor, loop_state.pi, loop_state.ri);
+        cb(inpL, "loop_workspace_entry", -1);
+    } else {
+        GGML_ASSERT(loop_state.m_prev != nullptr);
+        inpL = loop_state.m_prev;
+    }
 
     auto * inp = build_inp_mem_hybrid();
 
@@ -163,8 +180,13 @@ llama_model_qwen35::graph::graph(const llm_graph_params & params) :
     ggml_tensor * inp_out_ids = build_inp_out_ids();
 
     // MTP/NextN layers are loaded as extra decoder blocks but not executed in the main pass.
-    for (int il = 0; il < n_layer; ++il) {
+    for (int il = il_start; il < il_end; ++il) {
         res->t_layer_inp[il] = inpL;
+
+        if (use_loop && loop_state.phase == LLAMA_LOOP_PHASE_CORE_PASS) {
+            inpL = loop->build_mixer(ctx0, il - loop->core_start(), inpL, loop_state.m_prev, loop_state.pi, loop_state.ri);
+            cb(inpL, "loop_mixer", il);
+        }
 
         ggml_tensor * inpSA = inpL;
 
@@ -213,6 +235,13 @@ llama_model_qwen35::graph::graph(const llm_graph_params & params) :
         inpL = cur;
     }
     cur = inpL;
+
+    if (use_loop && loop_state.phase != LLAMA_LOOP_PHASE_CODA) {
+        cb(cur, "loop_core_out", -1);
+        res->t_embd = cur;
+        ggml_build_forward_expand(gf, cur);
+        return;
+    }
 
     cur = build_norm(cur, model.output_norm, nullptr, LLM_NORM_RMS, -1);
 

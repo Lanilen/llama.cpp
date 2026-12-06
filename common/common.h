@@ -582,6 +582,13 @@ struct common_params {
     bool lora_init_without_apply = false; // only load lora to memory, but do not apply it to ctx (user can manually apply lora later using llama_adapter_lora_apply)
     std::vector<common_adapter_lora_info> lora_adapters; // lora adapter path with user defined scale
 
+    std::string loop_adapter_path;          // path to recurrent-loop GGUF sidecar (general.architecture = "recurrent-loop")
+    int32_t     loop_passes           = -1; // override max recurrent passes T (< 0 uses sidecar t_max)
+    float       loop_halt_thr         = 0.92f; // HaltingHead early-exit threshold (<= 0 disables)
+    float       loop_skip_thr_think   = 0.95f; // SkipGate threshold inside <think> (<= 0 disables; 9B state-guarded ~0.99)
+    float       loop_skip_thr_answer  = 0.95f; // SkipGate threshold outside <think> (<= 0 disables; 9B state-guarded ~0.85)
+    float       loop_omega            = 0.0f;  // LoopCD readout nudge inside <think>
+
     std::vector<common_control_vector_load_info> control_vectors; // control vector with user defined scale
 
     int32_t verbosity                  = 3;  // LOG_LEVEL_INFO
