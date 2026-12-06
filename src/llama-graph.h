@@ -1085,6 +1085,8 @@ public:
     ggml_tensor * t_embd_pooled = nullptr;
     ggml_tensor * t_embd_span   = nullptr; // [n_embd_out or 1, n_pooled], one row per span
     ggml_tensor * t_h_nextn     = nullptr; // [n_embd, n_outputs] hidden state before final output norm
+    ggml_tensor * t_loop_anchor = nullptr; // [n_embd, n_tokens] recurrent-loop anchor input
+    ggml_tensor * t_loop_m_prev = nullptr; // [n_embd, n_tokens] recurrent-loop m_prev input
 
     std::vector<ggml_tensor *> t_layer_inp;
     std::vector<ggml_tensor *> t_moe_hidden; // the newest token's row of t_layer_inp, for the MoE predictor (cparams.moe_hidden_inp)

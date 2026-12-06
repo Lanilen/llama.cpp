@@ -1624,6 +1624,8 @@ void llm_graph_result::reset() {
     t_embd_pooled = nullptr;
     t_embd_span   = nullptr;
     t_h_nextn     = nullptr;
+    t_loop_anchor = nullptr;
+    t_loop_m_prev = nullptr;
 
     t_layer_inp.resize(LLAMA_MAX_LAYERS + 1);
     std::fill(t_layer_inp.begin(), t_layer_inp.end(), nullptr);
@@ -1685,8 +1687,12 @@ void llm_graph_result::set_outputs(const llm_graph_params & params) {
     }
     {
         const auto & embeddings_layer_inp = params.cparams.embeddings_layer_inp;
+        const bool is_loop_split = params.loop != nullptr && params.loop_state.phase != LLAMA_LOOP_PHASE_FULL;
         for (size_t il = 0; il < embeddings_layer_inp.size() && !params.cparams.embeddings_layer_inp_dev; ++il) {
             if (embeddings_layer_inp[il]) {
+                if (is_loop_split && t_layer_inp[il] == nullptr) {
+                    continue;
+                }
                 GGML_ASSERT(t_layer_inp[il] != nullptr && "layer input tensor is null");
                 ggml_set_output(t_layer_inp[il]);
             }

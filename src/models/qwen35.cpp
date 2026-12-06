@@ -162,29 +162,40 @@ llama_model_qwen35::graph::graph(const llm_graph_params & params) :
                           (loop_state.phase == LLAMA_LOOP_PHASE_CODA           ? (int) n_layer :
                                                                                  loop->core_end());
 
+    ggml_tensor * t_loop_m_prev = nullptr;
     if (!use_loop || loop_state.phase == LLAMA_LOOP_PHASE_PRELUDE_AND_P0) {
         inpL = build_inp_embd(model.tok_embd);
         cb(inpL, "model.input_embed", -1);
     } else if (loop_state.phase == LLAMA_LOOP_PHASE_CORE_PASS) {
-        GGML_ASSERT(loop_state.anchor != nullptr && loop_state.m_prev != nullptr);
-        inpL = loop->build_workspace_entry(ctx0, loop_state.m_prev, loop_state.anchor, loop_state.pi, loop_state.ri);
+        ggml_tensor * t_anchor = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, n_embd, n_tokens);
+        t_loop_m_prev          = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, n_embd, n_tokens);
+        ggml_set_input(t_anchor);
+        ggml_set_input(t_loop_m_prev);
+        ggml_set_name(t_anchor,      "loop_anchor");
+        ggml_set_name(t_loop_m_prev, "loop_m_prev");
+        res->t_loop_anchor = t_anchor;
+        res->t_loop_m_prev = t_loop_m_prev;
+        inpL = loop->build_workspace_entry(ctx0, t_loop_m_prev, t_anchor, loop_state.pi, loop_state.ri);
         cb(inpL, "loop_workspace_entry", -1);
     } else {
-        GGML_ASSERT(loop_state.m_prev != nullptr);
-        inpL = loop_state.m_prev;
+        t_loop_m_prev = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, n_embd, n_tokens);
+        ggml_set_input(t_loop_m_prev);
+        ggml_set_name(t_loop_m_prev, "loop_m_prev");
+        res->t_loop_m_prev = t_loop_m_prev;
+        inpL = t_loop_m_prev;
     }
 
     auto * inp = build_inp_mem_hybrid();
 
     ggml_tensor * inp_pos     = build_inp_pos();
-    ggml_tensor * inp_out_ids = build_inp_out_ids();
+    ggml_tensor * inp_out_ids = (!use_loop || loop_state.phase == LLAMA_LOOP_PHASE_CODA) ? build_inp_out_ids() : nullptr;
 
     // MTP/NextN layers are loaded as extra decoder blocks but not executed in the main pass.
     for (int il = il_start; il < il_end; ++il) {
         res->t_layer_inp[il] = inpL;
 
         if (use_loop && loop_state.phase == LLAMA_LOOP_PHASE_CORE_PASS) {
-            inpL = loop->build_mixer(ctx0, il - loop->core_start(), inpL, loop_state.m_prev, loop_state.pi, loop_state.ri);
+            inpL = loop->build_mixer(ctx0, il - loop->core_start(), inpL, t_loop_m_prev, loop_state.pi, loop_state.ri);
             cb(inpL, "loop_mixer", il);
         }
 
@@ -237,7 +248,14 @@ llama_model_qwen35::graph::graph(const llm_graph_params & params) :
     cur = inpL;
 
     if (use_loop && loop_state.phase != LLAMA_LOOP_PHASE_CODA) {
+        if (loop_state.phase == LLAMA_LOOP_PHASE_PRELUDE_AND_P0) {
+            ggml_tensor * t_anchor_out = res->t_layer_inp[loop->core_start()];
+            GGML_ASSERT(t_anchor_out != nullptr);
+            ggml_set_output(t_anchor_out);
+            ggml_build_forward_expand(gf, t_anchor_out);
+        }
         cb(cur, "loop_core_out", -1);
+        ggml_set_output(cur);
         res->t_embd = cur;
         ggml_build_forward_expand(gf, cur);
         return;

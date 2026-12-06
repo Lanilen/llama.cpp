@@ -1511,6 +1511,20 @@ common_init_result_ptr common_init_from_params(common_params & params, bool mode
         common_set_adapter_lora(lctx, params.lora_adapters);
     }
 
+    if (!params.loop_adapter_path.empty()) {
+        if (!llama_loop_load(lctx, params.loop_adapter_path.c_str())) {
+            COM_ERR("failed to load recurrent-loop adapter '%s'\n", params.loop_adapter_path.c_str());
+            return res;
+        }
+        llama_loop_set_config(
+            lctx,
+            params.loop_passes,
+            params.loop_halt_thr,
+            params.loop_skip_thr_think,
+            params.loop_skip_thr_answer,
+            params.loop_omega);
+    }
+
     if (params.warmup) {
         COM_TRC("%s", "warming up the model with an empty run - please wait ... (--no-warmup to disable)\n");
 

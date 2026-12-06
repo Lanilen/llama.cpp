@@ -810,6 +810,25 @@ extern "C" {
                          int32_t   il_start,
                          int32_t   il_end);
 
+    // Load and attach a recurrent-depth loop GGUF sidecar (general.architecture = "recurrent-loop") to `ctx`.
+    LLAMA_API bool llama_loop_load(struct llama_context * ctx, const char * path);
+
+    // Configure recurrent-depth loop runtime thresholds (T < 0 uses sidecar t_max; <= 0 disables gate).
+    LLAMA_API void llama_loop_set_config(
+            struct llama_context * ctx,
+                         int32_t   T,
+                           float   halt_thr,
+                           float   skip_thr_think,
+                           float   skip_thr_answer,
+                           float   omega);
+
+    // Inform the context whether the next decode token is inside <think> (selects skip_thr_think and LoopCD).
+    LLAMA_API void llama_loop_set_in_think(struct llama_context * ctx, bool in_think);
+
+    // Telemetry from the most recent single-token recurrent-loop decode step.
+    LLAMA_API int32_t llama_loop_last_passes(const struct llama_context * ctx);
+    LLAMA_API bool    llama_loop_last_skipped(const struct llama_context * ctx);
+
     //
     // Memory
     //

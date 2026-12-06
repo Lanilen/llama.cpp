@@ -158,6 +158,13 @@ struct llama_context {
                 int32_t   il_start,
                 int32_t   il_end);
 
+    // Recurrent-depth loop sidecar
+    bool    loop_load(const std::string & path);
+    void    loop_set_config(const llama_loop_config & cfg);
+    void    loop_set_in_think(bool in_think);
+    int32_t loop_last_passes()  const { return loop_last_passes_val; }
+    bool    loop_last_skipped() const { return loop_last_skipped_val; }
+
     // process a single ubatch with a specific graph type
     // if memory_context is provided, it will be applied first to the context's memory
     // ret contains the status of the graph computation
@@ -166,6 +173,22 @@ struct llama_context {
                 const llama_ubatch & ubatch,
                     llm_graph_type   gtype,
             llama_memory_context_i * mctx,
+                       ggml_status & ret);
+
+    llm_graph_result * process_ubatch_loop_phase(
+                const llama_ubatch & ubatch,
+                    llm_graph_type   gtype,
+            llama_memory_context_i * mctx,
+                              bool   apply_mctx,
+                     const float *   anchor_in,
+                     const float *   m_prev_in,
+                       ggml_status & ret);
+
+    llm_graph_result * process_ubatch_loop(
+                const llama_ubatch & ubatch,
+                    llm_graph_type   gtype,
+            llama_memory_context_i * mctx,
+                            size_t   token_offset,
                        ggml_status & ret);
 
     int encode(const llama_batch_ext & batch_inp);
@@ -642,4 +665,12 @@ private:
     // members go in reverse order, and when the constructor throws (a compute buffer that does not fit) the destructor's
     // body, which resets it first, does not run; declared before the backends it was destroyed after them (a crash)
     llama_moe_cache_ptr moe_cache;
+
+    // Recurrent-depth loop sidecar (declared after `backends` so device buffers are freed before backends)
+    llama_loop_config           loop_cfg;
+    llama_loop_exec_state       loop_state_cur;
+    bool                        loop_in_think         = false;
+    int32_t                     loop_last_passes_val  = 1;
+    bool                        loop_last_skipped_val = false;
+    std::unique_ptr<llama_loop> loop_adapter;
 };

@@ -7,6 +7,7 @@
 #include "llama-batch.h"
 #include "llama-io.h"
 #include "llama-memory.h"
+#include "llama-memory-hybrid.h"
 #include "llama-mmap.h"
 #include "llama-model.h"
 #include "llama-moe-cache.h"
@@ -2393,6 +2394,287 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
     return res;
 }
 
+bool llama_context::loop_load(const std::string & path) {
+    auto loaded = llama_loop::load(path);
+    if (!loaded) {
+        return false;
+    }
+    if (loaded->d_model() != (int32_t) model.hparams.n_embd) {
+        LLAMA_LOG_ERROR("%s: loop d_model (%d) != model n_embd (%u)\n",
+                __func__, loaded->d_model(), model.hparams.n_embd);
+        return false;
+    }
+    if (loaded->core_end() > (int32_t) model.hparams.n_layer()) {
+        LLAMA_LOG_ERROR("%s: loop core_end (%d) > model n_layer (%u)\n",
+                __func__, loaded->core_end(), model.hparams.n_layer());
+        return false;
+    }
+    ggml_backend_t target = backend_cpu;
+    if (!backends.empty() && loaded->core_start() < (int32_t) model.layers.size()) {
+        ggml_tensor * probe = model.layers[(size_t) loaded->core_start()].attn_norm;
+        if (probe && probe->buffer && !ggml_backend_buffer_is_host(probe->buffer)) {
+            ggml_backend_dev_t dev = ggml_backend_buft_get_device(ggml_backend_buffer_get_type(probe->buffer));
+            for (const auto & b : backends) {
+                if (ggml_backend_get_device(b.get()) == dev) {
+                    target = b.get();
+                    break;
+                }
+            }
+        }
+    }
+    if (!loaded->attach_model(&model, target)) {
+        LLAMA_LOG_ERROR("%s: failed to attach loop adapter weights to backend '%s'\n",
+                __func__, target ? ggml_backend_name(target) : "cpu");
+        return false;
+    }
+    LLAMA_LOG_INFO("%s: attached recurrent-loop sidecar to backend '%s' (core=[%d,%d), T=%d, shared_gdn=%d)\n",
+            __func__, target ? ggml_backend_name(target) : "cpu",
+            loaded->core_start(), loaded->core_end(), loaded->t_max(), (int) loaded->shared_gdn());
+    loop_adapter = std::move(loaded);
+    loop_state_cur = {};
+    graph_invalidate();
+    return true;
+}
+
+void llama_context::loop_set_config(const llama_loop_config & cfg) {
+    loop_cfg = cfg;
+}
+
+void llama_context::loop_set_in_think(bool in_think) {
+    loop_in_think = in_think;
+}
+
+llm_graph_result * llama_context::process_ubatch_loop_phase(
+        const llama_ubatch & ubatch,
+        llm_graph_type gtype,
+        llama_memory_context_i * mctx,
+        bool apply_mctx,
+        const float * anchor_in,
+        const float * m_prev_in,
+        ggml_status & ret) {
+    if (apply_mctx && mctx && !mctx->apply()) {
+        LLAMA_LOG_ERROR("%s: failed to apply memory context\n", __func__);
+        ret = GGML_STATUS_FAILED;
+        return nullptr;
+    }
+
+    sched_cur = sched.get();
+    llm_graph_result * res = get_gf_res_prev();
+    const auto gparams = graph_params(res, ubatch, mctx, gtype);
+
+    gf_res_prev_active = nullptr;
+    res->reset();
+    ggml_backend_sched_reset(sched_cur);
+    ggml_backend_sched_set_eval_callback(sched_cur, cparams.cb_eval, cparams.cb_eval_user_data);
+
+    ggml_cgraph * gf = model.build_graph(gparams);
+    if (!gf) {
+        LLAMA_LOG_ERROR("%s: failed to build loop phase %d graph\n", __func__, (int) loop_state_cur.phase);
+        ret = GGML_STATUS_FAILED;
+        return nullptr;
+    }
+    if (!ggml_backend_sched_alloc_graph(sched_cur, gf)) {
+        LLAMA_LOG_ERROR("%s: failed to allocate loop phase %d graph\n", __func__, (int) loop_state_cur.phase);
+        ret = GGML_STATUS_ALLOC_FAILED;
+        return nullptr;
+    }
+
+    res->set_inputs(&ubatch);
+    const size_t h_bytes = (size_t) ubatch.n_tokens * (size_t) model.hparams.n_embd * sizeof(float);
+    if (res->t_loop_anchor && anchor_in) {
+        ggml_backend_tensor_set(res->t_loop_anchor, anchor_in, 0, h_bytes);
+    }
+    if (res->t_loop_m_prev && m_prev_in) {
+        ggml_backend_tensor_set(res->t_loop_m_prev, m_prev_in, 0, h_bytes);
+    }
+
+    const auto status = graph_compute(gf, ubatch.n_tokens > 1);
+    if (status != GGML_STATUS_SUCCESS) {
+        LLAMA_LOG_ERROR("%s: loop phase %d compute failed: %d\n", __func__, (int) loop_state_cur.phase, status);
+        ret = status;
+        return nullptr;
+    }
+
+    ret = GGML_STATUS_SUCCESS;
+    return res;
+}
+
+llm_graph_result * llama_context::process_ubatch_loop(
+        const llama_ubatch & ubatch,
+        llm_graph_type gtype,
+        llama_memory_context_i * mctx,
+        size_t token_offset,
+        ggml_status & ret) {
+    GGML_ASSERT(loop_adapter != nullptr);
+    const int32_t d          = loop_adapter->d_model();
+    const int32_t core_start = loop_adapter->core_start();
+    const int32_t core_end   = loop_adapter->core_end();
+    const int32_t T          = (loop_cfg.T > 0) ? loop_cfg.T : loop_adapter->t_max();
+    const int32_t slots      = loop_adapter->slots();
+    const size_t  n_tok      = ubatch.n_tokens;
+    const size_t  n_floats   = n_tok * (size_t) d;
+    const size_t  n_bytes    = n_floats * sizeof(float);
+
+    // 1. Snapshot pre-ubatch core recurrent (GDN) states for shared_gdn single-committed-state execution
+    struct core_recr_snap {
+        int32_t il = -1;
+        std::vector<uint8_t> r_bytes;
+        std::vector<uint8_t> s_bytes;
+        std::vector<uint8_t> p_bytes;
+    };
+    std::vector<core_recr_snap> snaps;
+    llama_memory_recurrent * mem_recr = nullptr;
+    if (T >= 2) {
+        if (auto * hyb = dynamic_cast<llama_memory_hybrid *>(memory.get())) {
+            mem_recr = hyb->get_mem_recr();
+        } else {
+            mem_recr = dynamic_cast<llama_memory_recurrent *>(memory.get());
+        }
+        if (mem_recr != nullptr) {
+            synchronize();
+            for (int32_t il = core_start; il < core_end; ++il) {
+                if (!model.hparams.is_recr(il)) {
+                    continue;
+                }
+                core_recr_snap sn;
+                sn.il = il;
+                if (il < (int32_t) mem_recr->r_l.size() && mem_recr->r_l[(size_t) il]) {
+                    sn.r_bytes.resize(ggml_nbytes(mem_recr->r_l[(size_t) il]));
+                    ggml_backend_tensor_get(mem_recr->r_l[(size_t) il], sn.r_bytes.data(), 0, sn.r_bytes.size());
+                }
+                if (il < (int32_t) mem_recr->s_l.size() && mem_recr->s_l[(size_t) il]) {
+                    sn.s_bytes.resize(ggml_nbytes(mem_recr->s_l[(size_t) il]));
+                    ggml_backend_tensor_get(mem_recr->s_l[(size_t) il], sn.s_bytes.data(), 0, sn.s_bytes.size());
+                }
+                if (il < (int32_t) mem_recr->p_l.size() && mem_recr->p_l[(size_t) il]) {
+                    sn.p_bytes.resize(ggml_nbytes(mem_recr->p_l[(size_t) il]));
+                    ggml_backend_tensor_get(mem_recr->p_l[(size_t) il], sn.p_bytes.data(), 0, sn.p_bytes.size());
+                }
+                snaps.push_back(std::move(sn));
+            }
+        }
+    }
+
+    auto restore_core_recr = [&]() {
+        if (!mem_recr || snaps.empty()) {
+            return;
+        }
+        synchronize();
+        for (const auto & sn : snaps) {
+            if (!sn.r_bytes.empty() && mem_recr->r_l[(size_t) sn.il]) {
+                ggml_backend_tensor_set(mem_recr->r_l[(size_t) sn.il], sn.r_bytes.data(), 0, sn.r_bytes.size());
+            }
+            if (!sn.s_bytes.empty() && mem_recr->s_l[(size_t) sn.il]) {
+                ggml_backend_tensor_set(mem_recr->s_l[(size_t) sn.il], sn.s_bytes.data(), 0, sn.s_bytes.size());
+            }
+            if (!sn.p_bytes.empty() && mem_recr->p_l[(size_t) sn.il]) {
+                ggml_backend_tensor_set(mem_recr->p_l[(size_t) sn.il], sn.p_bytes.data(), 0, sn.p_bytes.size());
+            }
+        }
+    };
+
+    // 2. Phase 1: Prelude [0, core_start) + Pass-0 Core [core_start, core_end)
+    loop_state_cur = { LLAMA_LOOP_PHASE_PRELUDE_AND_P0, -1, 0, false, nullptr, nullptr };
+    llm_graph_result * res_p0 = process_ubatch_loop_phase(ubatch, gtype, mctx, /*apply_mctx=*/true, nullptr, nullptr, ret);
+    if (!res_p0) {
+        loop_state_cur = {};
+        return nullptr;
+    }
+
+    // Extract any tapped prelude/core layer inputs (e.g. Pantheon anchor_layer) before graph buffers are reused
+    extract_layer_inputs(res_p0, token_offset, n_tok);
+
+    std::vector<float> anchor(n_floats), m0(n_floats);
+    ggml_tensor * t_anchor_out = res_p0->get_layer_inp(core_start);
+    ggml_tensor * t_m0_out     = res_p0->get_embd();
+    GGML_ASSERT(t_anchor_out != nullptr && t_m0_out != nullptr);
+    ggml_backend_tensor_get(t_anchor_out, anchor.data(), 0, n_bytes);
+    ggml_backend_tensor_get(t_m0_out,     m0.data(),     0, n_bytes);
+
+    std::vector<float> m_final(n_floats);
+    bool coda_on = false;
+
+    if (T <= 1) {
+        m_final = m0;
+        coda_on = false;
+        loop_last_passes_val  = 1;
+        loop_last_skipped_val = false;
+    } else {
+        // 3. Pass-0 SkipGateHead check (single-token decode only)
+        bool skipped = false;
+        if (n_tok == 1 && loop_adapter->has_skip_gate()) {
+            const float thr = loop_in_think ? loop_cfg.skip_thr_think : loop_cfg.skip_thr_answer;
+            if (thr > 0.0f) {
+                const float sp = loop_adapter->eval_skip_gate(m0.data(), anchor.data());
+                if (sp >= thr) {
+                    skipped = true;
+                }
+            }
+        }
+
+        if (skipped) {
+            // Pass-0 core GDN & KV states are already committed in place; preserve coda_on = true
+            m_final = m0;
+            coda_on = true;
+            loop_last_passes_val  = 1;
+            loop_last_skipped_val = true;
+        } else {
+            // 4. Recurrent core passes p = 1..T-1
+            std::vector<float> m_prev   = m0;
+            std::vector<float> m_before = m0;
+            std::vector<float> m_p(n_floats);
+            int32_t exit_p = T - 1;
+
+            for (int32_t p = 1; p < T; ++p) {
+                restore_core_recr();
+
+                const int32_t pi = std::min(p - 1, slots - 1);
+                const int32_t ri = loop_adapter->use_rem() ? std::min(std::max(T - 1 - p, 0), slots - 1) : 0;
+                loop_state_cur = { LLAMA_LOOP_PHASE_CORE_PASS, pi, ri, false, nullptr, nullptr };
+
+                llm_graph_result * res_p = process_ubatch_loop_phase(
+                        ubatch, gtype, mctx, /*apply_mctx=*/false, anchor.data(), m_prev.data(), ret);
+                if (!res_p) {
+                    loop_state_cur = {};
+                    return nullptr;
+                }
+
+                ggml_tensor * t_mp_out = res_p->get_embd();
+                GGML_ASSERT(t_mp_out != nullptr);
+                ggml_backend_tensor_get(t_mp_out, m_p.data(), 0, n_bytes);
+
+                m_before.swap(m_prev);
+                m_prev.swap(m_p);
+
+                if (n_tok == 1 && p < T - 1 && loop_adapter->has_halt_head() && loop_cfg.halt_thr > 0.0f) {
+                    const auto h_out = loop_adapter->eval_halt_head(m_prev.data(), m_before.data(), pi);
+                    if (h_out.prob >= loop_cfg.halt_thr) {
+                        exit_p = p;
+                        break;
+                    }
+                }
+            }
+
+            loop_last_passes_val  = exit_p + 1;
+            loop_last_skipped_val = false;
+
+            if (n_tok == 1 && loop_in_think && loop_cfg.omega != 0.0f) {
+                llama_loop::eval_loopcd(m_prev.data(), m_before.data(), d, loop_cfg.omega, m_final.data());
+            } else {
+                m_final = std::move(m_prev);
+            }
+            coda_on = true;
+        }
+    }
+
+    // 5. Phase 3: Coda [core_end, n_layer) + final RMSNorm + LM head
+    loop_state_cur = { LLAMA_LOOP_PHASE_CODA, -1, 0, coda_on, nullptr, nullptr };
+    llm_graph_result * res_coda = process_ubatch_loop_phase(
+            ubatch, gtype, mctx, /*apply_mctx=*/false, nullptr, m_final.data(), ret);
+    loop_state_cur = {};
+    return res_coda;
+}
+
 int llama_context::encode(const llama_batch_ext & batch_inp) {
     if (batch_inp.tokens.empty()) {
         LLAMA_LOG_ERROR("%s: n_tokens == 0\n", __func__);
@@ -3081,7 +3363,9 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
 
         ggml_status status;
 
-        const auto * res = process_ubatch(ubatch, ctx_type_to_graph_type(cparams.ctx_type), mctx.get(), status);
+        const auto * res = loop_adapter
+            ? process_ubatch_loop(ubatch, ctx_type_to_graph_type(cparams.ctx_type), mctx.get(), (size_t) n_tokens_prev, status)
+            : process_ubatch     (ubatch, ctx_type_to_graph_type(cparams.ctx_type), mctx.get(), status);
 
         if (!res) {
             // the last ubatch failed or was aborted -> remove all positions of that ubatch from the memory module
@@ -3514,6 +3798,9 @@ bool llama_context::extract_layer_inputs(const llm_graph_result * res, size_t to
         }
         ggml_tensor * t = res->get_layer_inp((int) il);
         if (!t) {
+            if (loop_adapter != nullptr) {
+                continue;
+            }
             GGML_ABORT("layer input tensor not found");
         }
 
@@ -3821,6 +4108,8 @@ llm_graph_params llama_context::graph_params(
         /*.n_outputs   =*/ n_outputs,
         /*.cb          =*/ graph_get_cb(),
         /*.res         =*/ res,
+        /*.loop        =*/ loop_adapter.get(),
+        /*.loop_state  =*/ loop_state_cur,
     };
 }
 
@@ -6139,4 +6428,44 @@ void llama_moe_cache_verify(struct llama_context * ctx) {
     if (llama_moe_cache * cache = ctx->get_moe_cache()) {
         cache->verify();
     }
+}
+
+bool llama_loop_load(struct llama_context * ctx, const char * path) {
+    if (!ctx || !path) {
+        return false;
+    }
+    return ctx->loop_load(path);
+}
+
+void llama_loop_set_config(
+        struct llama_context * ctx,
+        int32_t T,
+        float halt_thr,
+        float skip_thr_think,
+        float skip_thr_answer,
+        float omega) {
+    if (!ctx) {
+        return;
+    }
+    llama_loop_config cfg;
+    cfg.T               = T;
+    cfg.halt_thr        = halt_thr;
+    cfg.skip_thr_think  = skip_thr_think;
+    cfg.skip_thr_answer = skip_thr_answer;
+    cfg.omega           = omega;
+    ctx->loop_set_config(cfg);
+}
+
+void llama_loop_set_in_think(struct llama_context * ctx, bool in_think) {
+    if (ctx) {
+        ctx->loop_set_in_think(in_think);
+    }
+}
+
+int32_t llama_loop_last_passes(const struct llama_context * ctx) {
+    return ctx ? ctx->loop_last_passes() : 1;
+}
+
+bool llama_loop_last_skipped(const struct llama_context * ctx) {
+    return ctx ? ctx->loop_last_skipped() : false;
 }
