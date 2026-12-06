@@ -3921,7 +3921,9 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
                 continue;
             }
             if (next < e) {
-                upload((const uint8_t *) src->data + next*expert_size, next*expert_size, (e - next)*expert_size);
+                if (!lctx->moe_cache->upload_experts(src, dst, next*expert_size, (e - next)*expert_size)) {
+                    upload((const uint8_t *) src->data + next*expert_size, next*expert_size, (e - next)*expert_size);
+                }
                 cst.bytes += copy_stats ? (e - next)*expert_size : 0;
                 cst.calls += copy_stats;
             }
@@ -3934,7 +3936,9 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
         const size_t padding = last < n_expert - 1 ? std::min<size_t>(expert_size, 512) : 0;
         const size_t size    = (last + 1 - next)*expert_size + padding;
         if (size > 0) {
-            upload((const uint8_t *) src->data + offset, offset, size);
+            if (!(lctx->moe_cache && lctx->moe_cache->upload_experts(src, dst, offset, size))) {
+                upload((const uint8_t *) src->data + offset, offset, size);
+            }
             cst.bytes += copy_stats ? size : 0;
             cst.calls += copy_stats;
         }
@@ -3943,6 +3947,9 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
     }
     if (any_fast) {
         lctx->moe_cache->offload_finish(backend);
+    }
+    if (lctx->moe_cache) {
+        lctx->moe_cache->flush_uploads(backend);
     }
     if (copy_stats) {
         cst.us += ggml_time_us() - t_copy_start_us;
