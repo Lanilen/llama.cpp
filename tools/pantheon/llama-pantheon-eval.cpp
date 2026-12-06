@@ -144,6 +144,16 @@ int main(int argc, char ** argv) {
         gcfg.presence_penalty = item.value("presence_penalty", params.sampling.penalty_present);
         gcfg.seed             = (uint32_t) item.value("seed", (int) params.sampling.seed);
 
+        if (!params.loop_adapter_path.empty()) {
+            gcfg.on_think_changed = [ctx](bool in_think) {
+                llama_loop_set_in_think(ctx, in_think);
+            };
+            gcfg.on_step_telemetry = [ctx](int32_t & passes, bool & skipped) {
+                passes  = llama_loop_last_passes(ctx);
+                skipped = llama_loop_last_skipped(ctx);
+            };
+        }
+
         const auto gres = llama_pantheon_generate(ctx, model, pantheon.get(), prompt_toks, gcfg);
         const double tok_s = gres.elapsed_ms > 0.0 ? (1000.0 * (double) gres.total_fwd_steps / gres.elapsed_ms) : 0.0;
         const double avg_p = gres.total_fwd_steps > 0 ? ((double) gres.sum_passes / (double) gres.total_fwd_steps) : 1.0;
