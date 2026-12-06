@@ -126,6 +126,7 @@ struct llama_recr_snap * llama_recr_snap_capture(struct llama_context * ctx, lla
     if (!mr) {
         return nullptr;
     }
+    ctx->synchronize();
     const int32_t cell = find_seq_cell(mr, seq_id);
     if (cell < 0) {
         return nullptr;
@@ -220,6 +221,7 @@ bool llama_recr_rewind_blend(
     if (!ctx) {
         return false;
     }
+    ctx->synchronize();
     llama_kv_cache * attn = nullptr;
     llama_memory_recurrent * mr = get_recr_mem(ctx, &attn);
 
