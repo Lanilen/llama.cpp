@@ -179,7 +179,7 @@ int main(int argc, char ** argv) {
         rec["elapsed_ms"]       = gres.elapsed_ms;
         rec["tok_per_s"]        = tok_s;
 
-        out << rec.dump() << "\n";
+        out << rec.dump(-1, ' ', false, json::error_handler_t::replace) << "\n";
         out.flush();
         n_run++;
 
