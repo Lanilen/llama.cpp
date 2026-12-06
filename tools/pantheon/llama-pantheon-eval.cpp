@@ -1,0 +1,184 @@
+#include "arg.h"
+#include "common.h"
+#include <nlohmann/json.hpp>
+#include "llama-pantheon.h"
+#include "llama.h"
+
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <fstream>
+#include <iostream>
+#include <string>
+#include <unordered_set>
+#include <vector>
+
+using json = nlohmann::json;
+
+static llama_pantheon_effort parse_effort(const std::string & s) {
+    if (s == "off" || s == "none" || s == "0") return LLAMA_PANTHEON_EFFORT_OFF;
+    if (s == "low")                            return LLAMA_PANTHEON_EFFORT_LOW;
+    if (s == "high")                           return LLAMA_PANTHEON_EFFORT_HIGH;
+    return LLAMA_PANTHEON_EFFORT_MEDIUM;
+}
+
+static std::vector<llama_token> tokenize_prompt(const llama_vocab * vocab, const std::string & text) {
+    int32_t cap = (int32_t) text.size() + 32;
+    std::vector<llama_token> toks((size_t) cap);
+    int32_t n = llama_tokenize(vocab, text.c_str(), (int32_t) text.size(), toks.data(), cap, false, true);
+    if (n < 0) {
+        toks.resize((size_t) (-n));
+        n = llama_tokenize(vocab, text.c_str(), (int32_t) text.size(), toks.data(), -n, false, true);
+    }
+    if (n < 0) {
+        return {};
+    }
+    toks.resize((size_t) n);
+    return toks;
+}
+
+int main(int argc, char ** argv) {
+    std::string prompts_path;
+    std::string out_path;
+    int32_t     override_max_new = -1;
+
+    std::vector<char *> fwd_argv;
+    fwd_argv.push_back(argv[0]);
+    for (int i = 1; i < argc; ++i) {
+        if (std::strcmp(argv[i], "--prompts") == 0 && i + 1 < argc) {
+            prompts_path = argv[++i];
+        } else if (std::strcmp(argv[i], "--out") == 0 && i + 1 < argc) {
+            out_path = argv[++i];
+        } else if (std::strcmp(argv[i], "--max-new") == 0 && i + 1 < argc) {
+            override_max_new = std::atoi(argv[++i]);
+        } else {
+            fwd_argv.push_back(argv[i]);
+        }
+    }
+
+    if (prompts_path.empty() || out_path.empty()) {
+        std::fprintf(stderr, "Usage: %s -m MODEL.gguf --prompts IN.jsonl --out OUT.jsonl [--pantheon SIDECAR.gguf --pantheon-effort medium] [llama args...]\n", argv[0]);
+        return 1;
+    }
+
+    common_params params;
+    params.warmup = false;
+    if (!common_params_parse((int) fwd_argv.size(), fwd_argv.data(), params, LLAMA_EXAMPLE_COMMON)) {
+        return 1;
+    }
+    common_init();
+    llama_backend_init();
+    llama_numa_init(params.numa);
+
+    // Optional Pantheon sidecar
+    std::unique_ptr<llama_pantheon> pantheon;
+    const llama_pantheon_effort effort = parse_effort(params.pantheon_effort);
+    if (!params.pantheon_path.empty() && effort != LLAMA_PANTHEON_EFFORT_OFF) {
+        pantheon = llama_pantheon::load(params.pantheon_path);
+        if (!pantheon) {
+            std::fprintf(stderr, "error: failed to load pantheon sidecar '%s'\n", params.pantheon_path.c_str());
+            return 1;
+        }
+        std::fprintf(stderr, "[pantheon-eval] loaded pantheon '%s' (effort=%s, anchor_L=%d, monitor_L=%d, gdn_dim=%d)\n",
+                params.pantheon_path.c_str(), params.pantheon_effort.c_str(),
+                pantheon->anchor_layer(), pantheon->monitor_layer(), pantheon->gdn_dim());
+    }
+
+    auto llama_init = common_init_from_params(params);
+    llama_model *   model = llama_init->model();
+    llama_context * ctx   = llama_init->context();
+    if (!model || !ctx) {
+        std::fprintf(stderr, "error: failed to load model/context\n");
+        return 1;
+    }
+    const llama_vocab * vocab = llama_model_get_vocab(model);
+
+    // Load already-completed IDs for item-level resume
+    std::unordered_set<std::string> done_ids;
+    {
+        std::ifstream existing(out_path);
+        std::string line;
+        while (std::getline(existing, line)) {
+            if (line.empty()) continue;
+            try {
+                auto j = json::parse(line);
+                if (j.contains("id")) {
+                    done_ids.insert(j["id"].is_string() ? j["id"].get<std::string>() : j["id"].dump());
+                }
+            } catch (...) {}
+        }
+    }
+
+    std::ifstream in(prompts_path);
+    if (!in.good()) {
+        std::fprintf(stderr, "error: cannot open prompts file '%s'\n", prompts_path.c_str());
+        return 1;
+    }
+    std::ofstream out(out_path, std::ios::app);
+    if (!out.good()) {
+        std::fprintf(stderr, "error: cannot open output file '%s'\n", out_path.c_str());
+        return 1;
+    }
+
+    int n_run = 0, n_skip = 0;
+    std::string line;
+    while (std::getline(in, line)) {
+        if (line.empty()) continue;
+        json item = json::parse(line);
+        const std::string id_str = item["id"].is_string() ? item["id"].get<std::string>() : item["id"].dump();
+        if (done_ids.count(id_str) > 0) {
+            n_skip++;
+            continue;
+        }
+
+        const std::string prompt_str = item.at("prompt").get<std::string>();
+        const auto prompt_toks = tokenize_prompt(vocab, prompt_str);
+
+        llama_pantheon_gen_config gcfg;
+        gcfg.effort           = effort;
+        gcfg.max_new          = (override_max_new > 0) ? override_max_new : item.value("max_new", params.n_predict > 0 ? params.n_predict : 4096);
+        gcfg.thinking         = item.value("thinking", true);
+        gcfg.temp             = item.value("temp", params.sampling.temp);
+        gcfg.top_p            = item.value("top_p", params.sampling.top_p);
+        gcfg.top_k            = item.value("top_k", params.sampling.top_k);
+        gcfg.presence_penalty = item.value("presence_penalty", params.sampling.penalty_present);
+        gcfg.seed             = (uint32_t) item.value("seed", (int) params.sampling.seed);
+
+        const auto gres = llama_pantheon_generate(ctx, model, pantheon.get(), prompt_toks, gcfg);
+        const double tok_s = gres.elapsed_ms > 0.0 ? (1000.0 * (double) gres.total_fwd_steps / gres.elapsed_ms) : 0.0;
+        const double avg_p = gres.total_fwd_steps > 0 ? ((double) gres.sum_passes / (double) gres.total_fwd_steps) : 1.0;
+
+        json rec;
+        rec["id"]               = item["id"];
+        if (item.contains("suite")) rec["suite"] = item["suite"];
+        if (item.contains("idx"))   rec["idx"]   = item["idx"];
+        rec["text"]             = gres.text;
+        rec["finish_reason"]    = gres.finish_reason;
+        rec["n_tokens"]         = (int) gres.tokens.size();
+        rec["prompt_tokens"]    = (int) prompt_toks.size();
+        rec["total_fwd"]        = gres.total_fwd_steps;
+        rec["peak_kv"]          = gres.peak_kv;
+        rec["n_rewinds"]        = gres.n_rewinds;
+        rec["closed_think"]     = gres.closed_think;
+        rec["closed_by_delphi"] = gres.closed_by_delphi;
+        rec["top_domain"]       = gres.top_domain;
+        rec["eff_min_think"]    = gres.eff_min_think;
+        rec["eff_max_rewinds"]  = gres.eff_max_rewinds;
+        rec["avg_passes"]       = avg_p;
+        rec["t1_skips"]         = gres.n_t1_skips;
+        rec["elapsed_ms"]       = gres.elapsed_ms;
+        rec["tok_per_s"]        = tok_s;
+
+        out << rec.dump() << "\n";
+        out.flush();
+        n_run++;
+
+        std::fprintf(stderr, "[pantheon-eval] #%d id=%s tok=%d fwd=%d rw=%d delphi=%d dom=%s avgP=%.2f %.1f tok/s\n",
+                n_run + n_skip, id_str.c_str(), (int) gres.tokens.size(), gres.total_fwd_steps,
+                gres.n_rewinds, (int) gres.closed_by_delphi, gres.top_domain.c_str(), avg_p, tok_s);
+    }
+
+    std::fprintf(stderr, "[pantheon-eval] done: ran=%d skipped=%d\n", n_run, n_skip);
+    llama_backend_free();
+    return 0;
+}

@@ -3,6 +3,7 @@
 #include "llama.h"
 
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <string>
 #include <vector>
@@ -124,3 +125,52 @@ private:
     struct impl;
     std::unique_ptr<impl> pimpl;
 };
+
+// End-to-end closed-loop generation driver (exact parity with Python `pantheon.engine`).
+// Works both with `pantheon != nullptr` (Pantheon + Delphi) and `pantheon == nullptr` (apples-to-apples baseline).
+struct llama_pantheon_gen_config {
+    llama_pantheon_effort effort              = LLAMA_PANTHEON_EFFORT_MEDIUM;
+    int32_t               max_new             = 4096;
+    bool                  thinking            = true;
+    float                 temp                = 0.0f;
+    float                 top_p               = 0.95f;
+    int32_t               top_k               = 20;
+    float                 presence_penalty    = 0.0f;
+    uint32_t              seed                = 42;
+    int32_t               max_checkpoints     = 32;
+    int32_t               min_rewind_tokens   = 20;
+    int32_t               max_rewinds_per_unit = 2;
+    int32_t               cooldown_tokens     = 24;
+    int32_t               min_crystal_tokens  = 12;
+    int32_t               max_crystal_tokens  = 48;
+    float                 default_gdn_alpha   = 0.85f;
+    bool                  norm_preserve       = true;
+    bool                  require_confirm     = true;
+    bool                  require_substantive = true;
+    std::function<void(bool)> on_think_changed;
+    std::function<void(int32_t &, bool &)> on_step_telemetry;
+};
+
+struct llama_pantheon_gen_result {
+    std::vector<llama_token> tokens;
+    std::string              text;
+    std::string              finish_reason;
+    std::string              top_domain;
+    int32_t                  eff_min_think    = 0;
+    int32_t                  eff_max_rewinds  = 0;
+    int32_t                  n_rewinds        = 0;
+    int32_t                  total_fwd_steps  = 0;
+    int32_t                  peak_kv          = 0;
+    int32_t                  sum_passes       = 0;
+    int32_t                  n_t1_skips       = 0;
+    bool                     closed_by_delphi = false;
+    bool                     closed_think     = false;
+    double                   elapsed_ms       = 0.0;
+};
+
+llama_pantheon_gen_result llama_pantheon_generate(
+        llama_context * ctx,
+        const llama_model * model,
+        const llama_pantheon * pantheon,
+        const std::vector<llama_token> & prompt_tokens,
+        const llama_pantheon_gen_config & cfg);

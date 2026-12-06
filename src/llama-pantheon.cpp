@@ -11,10 +11,13 @@
 #include "gguf.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <regex>
+#include <unordered_map>
+#include <unordered_set>
 #include <unordered_map>
 
 // ============================================================================
@@ -1155,4 +1158,583 @@ const char * llama_pantheon::classify_boundary(const std::string & prev_tail, co
         return "sentence";
     }
     return nullptr;
+}
+
+// ============================================================================
+// End-to-end closed-loop generation driver (parity with pantheon/engine.py)
+// ============================================================================
+
+namespace {
+
+struct recr_snap_guard {
+    llama_recr_snap * ptr = nullptr;
+    recr_snap_guard() = default;
+    explicit recr_snap_guard(llama_recr_snap * p) : ptr(p) {}
+    ~recr_snap_guard() { if (ptr) llama_recr_snap_free(ptr); }
+    recr_snap_guard(const recr_snap_guard &) = delete;
+    recr_snap_guard & operator=(const recr_snap_guard &) = delete;
+    recr_snap_guard(recr_snap_guard && o) noexcept : ptr(o.ptr) { o.ptr = nullptr; }
+    recr_snap_guard & operator=(recr_snap_guard && o) noexcept {
+        if (this != &o) {
+            if (ptr) llama_recr_snap_free(ptr);
+            ptr = o.ptr;
+            o.ptr = nullptr;
+        }
+        return *this;
+    }
+    void reset(llama_recr_snap * p = nullptr) {
+        if (ptr) llama_recr_snap_free(ptr);
+        ptr = p;
+    }
+};
+
+struct boundary_cp {
+    int32_t            unit_id      = 0;
+    int32_t            gen_idx      = 0;
+    llama_pos          abs_seq_len  = 0;
+    llama_token        reentry_tok  = LLAMA_TOKEN_NULL;
+    int32_t            rewind_count = 0;
+    recr_snap_guard    snap;
+    std::vector<float> hidden_anchor;
+};
+
+std::string tok_to_piece_str(const llama_vocab * vocab, llama_token tok) {
+    char buf[256];
+    int32_t n = llama_token_to_piece(vocab, tok, buf, (int32_t) sizeof(buf), 0, true);
+    if (n < 0) {
+        std::string out((size_t) (-n), '\0');
+        n = llama_token_to_piece(vocab, tok, out.data(), -n, 0, true);
+        if (n > 0) {
+            out.resize((size_t) n);
+            return out;
+        }
+        return "";
+    }
+    return std::string(buf, (size_t) n);
+}
+
+std::vector<llama_token> encode_simple(const llama_vocab * vocab, const std::string & text) {
+    int32_t cap = (int32_t) text.size() + 8;
+    std::vector<llama_token> toks((size_t) cap);
+    int32_t n = llama_tokenize(vocab, text.c_str(), (int32_t) text.size(), toks.data(), cap, false, true);
+    if (n < 0) {
+        toks.resize((size_t) (-n));
+        n = llama_tokenize(vocab, text.c_str(), (int32_t) text.size(), toks.data(), -n, false, true);
+    }
+    if (n < 0) {
+        return {};
+    }
+    toks.resize((size_t) n);
+    return toks;
+}
+
+void compute_logit_scalars(const float * logits, int32_t n_vocab, llama_pantheon_step_scalars & sc) {
+    if (!logits || n_vocab <= 0) {
+        return;
+    }
+    float m1 = -1e30f, m2 = -1e30f;
+    for (int32_t i = 0; i < n_vocab; ++i) {
+        const float v = logits[i];
+        if (v > m1) {
+            m2 = m1;
+            m1 = v;
+        } else if (v > m2) {
+            m2 = v;
+        }
+    }
+    double sum = 0.0;
+    double sum_p_logp = 0.0;
+    for (int32_t i = 0; i < n_vocab; ++i) {
+        const double e = std::exp((double) logits[i] - (double) m1);
+        sum += e;
+    }
+    const double inv_sum = 1.0 / std::max(1e-30, sum);
+    for (int32_t i = 0; i < n_vocab; ++i) {
+        const double p = std::exp((double) logits[i] - (double) m1) * inv_sum;
+        if (p > 1e-12) {
+            sum_p_logp += p * std::log(p);
+        }
+    }
+    const double p1 = inv_sum;
+    const double p2 = std::exp((double) m2 - (double) m1) * inv_sum;
+    sc.entropy   = (float) (-sum_p_logp);
+    sc.top1_prob = (float) p1;
+    sc.margin    = (float) (p1 - p2);
+}
+
+int decode_one(llama_context * ctx, llama_token tok, llama_pos pos) {
+    llama_batch b = llama_batch_init(1, 0, 1);
+    b.n_tokens     = 1;
+    b.token[0]     = tok;
+    b.pos[0]       = pos;
+    b.n_seq_id[0]  = 1;
+    b.seq_id[0][0] = 0;
+    b.logits[0]    = 1;
+    const int rc   = llama_decode(ctx, b);
+    llama_batch_free(b);
+    return rc;
+}
+
+int decode_chunk(llama_context * ctx, const llama_token * toks, int32_t n_tok, llama_pos pos0, bool logits_last) {
+    const int32_t n_batch = std::max<int32_t>(1, (int32_t) llama_n_batch(ctx));
+    llama_batch b = llama_batch_init(n_batch, 0, 1);
+    int rc = 0;
+    for (int32_t off = 0; off < n_tok; off += n_batch) {
+        const int32_t chunk = std::min(n_batch, n_tok - off);
+        b.n_tokens = chunk;
+        for (int32_t i = 0; i < chunk; ++i) {
+            b.token[i]     = toks[off + i];
+            b.pos[i]       = pos0 + off + i;
+            b.n_seq_id[i]  = 1;
+            b.seq_id[i][0] = 0;
+            b.logits[i]    = (logits_last && off + i == n_tok - 1) ? 1 : 0;
+        }
+        rc = llama_decode(ctx, b);
+        if (rc != 0) {
+            break;
+        }
+    }
+    llama_batch_free(b);
+    return rc;
+}
+
+std::string make_fingerprint(const std::string & txt) {
+    std::string out;
+    out.reserve(160);
+    bool in_ws = true;
+    for (char c : txt) {
+        if (c == ' ' || c == '\n' || c == '\r' || c == '\t') {
+            if (!in_ws && !out.empty()) {
+                out.push_back(' ');
+                in_ws = true;
+            }
+        } else {
+            out.push_back(c);
+            in_ws = false;
+        }
+        if (out.size() >= 160) {
+            break;
+        }
+    }
+    return out;
+}
+
+} // namespace
+
+llama_pantheon_gen_result llama_pantheon_generate(
+        llama_context * ctx,
+        const llama_model * model,
+        const llama_pantheon * pantheon,
+        const std::vector<llama_token> & prompt_tokens,
+        const llama_pantheon_gen_config & cfg) {
+    const auto t_start = std::chrono::steady_clock::now();
+    llama_pantheon_gen_result res;
+    if (!ctx || !model || prompt_tokens.empty()) {
+        res.finish_reason = "error";
+        return res;
+    }
+
+    const llama_vocab * vocab   = llama_model_get_vocab(model);
+    const int32_t       n_vocab = llama_vocab_n_tokens(vocab);
+    const int32_t       n_embd  = llama_model_n_embd(model);
+
+    const bool use_pantheon = (pantheon != nullptr && cfg.effort != LLAMA_PANTHEON_EFFORT_OFF);
+    if (use_pantheon) {
+        pantheon->attach_taps(ctx);
+    }
+
+    // Resolve </think> token id and newline injection tokens
+    llama_token think_end_id = LLAMA_TOKEN_NULL;
+    {
+        auto tt = encode_simple(vocab, "</think>");
+        if (tt.size() == 1) {
+            think_end_id = tt[0];
+        }
+    }
+    auto nl2_toks = encode_simple(vocab, "\n\n");
+    if (nl2_toks.empty()) {
+        nl2_toks = encode_simple(vocab, "\n");
+    }
+
+    // Build sampler chain matching official HF / greedy config
+    llama_sampler_chain_params sparams = llama_sampler_chain_default_params();
+    llama_sampler * smpl = llama_sampler_chain_init(sparams);
+    if (cfg.presence_penalty > 0.0f) {
+        llama_sampler_chain_add(smpl, llama_sampler_init_penalties(
+            /*n_vocab=*/         n_vocab,
+            /*penalty_last_n=*/  -1,
+            /*penalty_repeat=*/  1.0f,
+            /*penalty_freq=*/    0.0f,
+            /*penalty_present=*/ cfg.presence_penalty));
+    }
+    if (cfg.temp <= 0.0f) {
+        llama_sampler_chain_add(smpl, llama_sampler_init_greedy());
+    } else {
+        if (cfg.top_k > 0) {
+            llama_sampler_chain_add(smpl, llama_sampler_init_top_k(cfg.top_k));
+        }
+        if (cfg.top_p < 1.0f) {
+            llama_sampler_chain_add(smpl, llama_sampler_init_top_p(cfg.top_p, 1));
+        }
+        llama_sampler_chain_add(smpl, llama_sampler_init_temp(cfg.temp));
+        llama_sampler_chain_add(smpl, llama_sampler_init_dist(cfg.seed));
+    }
+
+    // Clear KV/recurrent cache for fresh sequence
+    llama_memory_clear(llama_get_memory(ctx), true);
+    if (cfg.on_think_changed) {
+        cfg.on_think_changed(cfg.thinking);
+    }
+
+    // 1. Prefill prompt, leaving a clean re-entry snapshot before the last prompt token
+    const int32_t prompt_len = (int32_t) prompt_tokens.size();
+    recr_snap_guard snap_before_last;
+    llama_pos cur_pos = 0;
+    llama_pos abs_len_0 = 0;
+
+    if (use_pantheon && prompt_len >= 2) {
+        if (decode_chunk(ctx, prompt_tokens.data(), prompt_len - 1, 0, false) != 0) {
+            llama_sampler_free(smpl);
+            res.finish_reason = "decode_error";
+            return res;
+        }
+        snap_before_last.reset(llama_recr_snap_capture(ctx, 0));
+        abs_len_0 = prompt_len - 1;
+        if (decode_one(ctx, prompt_tokens.back(), abs_len_0) != 0) {
+            llama_sampler_free(smpl);
+            res.finish_reason = "decode_error";
+            return res;
+        }
+        cur_pos = prompt_len;
+    } else {
+        if (decode_chunk(ctx, prompt_tokens.data(), prompt_len, 0, true) != 0) {
+            llama_sampler_free(smpl);
+            res.finish_reason = "decode_error";
+            return res;
+        }
+        if (use_pantheon) {
+            snap_before_last.reset(llama_recr_snap_capture(ctx, 0));
+        }
+        abs_len_0 = prompt_len;
+        cur_pos   = prompt_len;
+    }
+    res.peak_kv = (int32_t) cur_pos;
+
+    // 2. Initialize Pantheon session & BoundaryStack
+    llama_pantheon::session sess;
+    std::vector<boundary_cp> stack;
+    int32_t next_unit_id = 0;
+    int32_t eff_min_think = 0;
+    int32_t eff_max_rewinds = 0;
+    int32_t min_unit_tokens = 16;
+    std::vector<float> gdn_feat;
+    recr_snap_guard prev_recr_state;
+
+    if (use_pantheon) {
+        sess = pantheon->new_session(cfg.effort);
+        const float * anchor_ptr = llama_get_embeddings_layer_inp(ctx, (uint32_t) (pantheon->anchor_layer() + 1));
+        const float * h0_ptr     = llama_get_embeddings_layer_inp(ctx, (uint32_t) (pantheon->monitor_layer() + 1));
+        pantheon->reset_session(sess, anchor_ptr);
+        eff_min_think   = pantheon->eff_min_think_tokens(sess);
+        eff_max_rewinds = pantheon->eff_max_rewinds(sess);
+        min_unit_tokens = pantheon->min_unit_tokens();
+        res.eff_min_think   = eff_min_think;
+        res.eff_max_rewinds = eff_max_rewinds;
+        const int32_t td = pantheon->top_domain_idx(sess);
+        if (td >= 0 && td < (int32_t) pantheon->experts().size()) {
+            res.top_domain = pantheon->experts()[(size_t) td];
+        }
+        if (pantheon->gdn_dim() > 0) {
+            gdn_feat.resize((size_t) pantheon->gdn_dim(), 0.0f);
+        }
+
+        boundary_cp cp0;
+        cp0.unit_id       = next_unit_id++;
+        cp0.gen_idx       = 0;
+        cp0.abs_seq_len   = abs_len_0;
+        cp0.reentry_tok   = prompt_tokens.back();
+        cp0.snap          = std::move(snap_before_last);
+        cp0.hidden_anchor.assign(h0_ptr, h0_ptr + n_embd);
+        stack.push_back(std::move(cp0));
+    }
+
+    auto stack_can_push = [&](int32_t gen_idx) -> bool {
+        if (stack.empty()) {
+            return true;
+        }
+        return (gen_idx - stack.back().gen_idx) >= min_unit_tokens;
+    };
+
+    auto stack_select_target = [&](int32_t cur_gen_idx, int32_t depth_back) -> boundary_cp * {
+        std::vector<size_t> elig;
+        for (size_t i = 0; i < stack.size(); ++i) {
+            if ((cur_gen_idx - stack[i].gen_idx) >= cfg.min_rewind_tokens &&
+                stack[i].rewind_count < cfg.max_rewinds_per_unit) {
+                elig.push_back(i);
+            }
+        }
+        if (elig.empty()) {
+            return nullptr;
+        }
+        const int32_t pick = std::clamp(depth_back, 0, (int32_t) elig.size() - 1);
+        return &stack[elig[elig.size() - 1 - (size_t) pick]];
+    };
+
+    std::vector<llama_token> gen_ids;
+    std::vector<std::string> gen_pieces;
+    gen_ids.reserve((size_t) std::min(cfg.max_new, 4096));
+    gen_pieces.reserve((size_t) std::min(cfg.max_new, 4096));
+
+    bool    in_think          = cfg.thinking;
+    bool    close_think_armed = false;
+    int32_t cooldown          = 0;
+    bool    crystal_active    = false;
+    bool    crystal_confirmed = false;
+    int32_t crystal_t1_idx    = 0;
+    int32_t crystal_depth     = 0;
+
+    std::unordered_map<int32_t, int32_t> pos_rewind_counts;
+    std::unordered_set<std::string>      pruned_fingerprints;
+    llama_pantheon_step_scalars          cur_sc;
+    if (use_pantheon) {
+        compute_logit_scalars(llama_get_logits_ith(ctx, -1), n_vocab, cur_sc);
+    }
+
+    res.finish_reason = "length";
+
+    // 3. Autoregressive closed-loop generation
+    while (res.total_fwd_steps < cfg.max_new && (int32_t) gen_ids.size() < cfg.max_new) {
+        const llama_token nxt = llama_sampler_sample(smpl, ctx, -1);
+        llama_sampler_accept(smpl, nxt);
+
+        if (llama_vocab_is_eog(vocab, nxt)) {
+            res.finish_reason = "stop";
+            break;
+        }
+
+        const std::string piece = tok_to_piece_str(vocab, nxt);
+        std::string prev_tail;
+        if (!gen_pieces.empty()) {
+            for (int i = (int) gen_pieces.size() - 1; i >= 0 && prev_tail.size() < 12; --i) {
+                prev_tail = gen_pieces[(size_t) i] + prev_tail;
+            }
+        }
+        gen_ids.push_back(nxt);
+        gen_pieces.push_back(piece);
+
+        if (think_end_id != LLAMA_TOKEN_NULL && nxt == think_end_id) {
+            in_think = false;
+            res.closed_think = true;
+            if (cfg.on_think_changed) {
+                cfg.on_think_changed(false);
+            }
+        }
+
+        const char * b_reason = use_pantheon ? llama_pantheon::classify_boundary(prev_tail, piece) : nullptr;
+        recr_snap_guard snap_before_nxt;
+        if (use_pantheon && b_reason != nullptr && !crystal_active && stack_can_push((int32_t) gen_ids.size())) {
+            snap_before_nxt.reset(llama_recr_snap_capture(ctx, 0));
+        }
+
+        if (decode_one(ctx, nxt, cur_pos) != 0) {
+            res.finish_reason = "decode_error";
+            break;
+        }
+        cur_pos += 1;
+        res.total_fwd_steps += 1;
+        if ((int32_t) cur_pos > res.peak_kv) {
+            res.peak_kv = (int32_t) cur_pos;
+        }
+
+        if (cfg.on_step_telemetry) {
+            int32_t passes = 1;
+            bool    skipped = false;
+            cfg.on_step_telemetry(passes, skipped);
+            res.sum_passes += passes;
+            if (skipped) {
+                res.n_t1_skips += 1;
+            }
+        } else {
+            res.sum_passes += 1;
+        }
+
+        if (!use_pantheon) {
+            continue;
+        }
+
+        const float * h_t = llama_get_embeddings_layer_inp(ctx, (uint32_t) (pantheon->monitor_layer() + 1));
+        compute_logit_scalars(llama_get_logits_ith(ctx, -1), n_vocab, cur_sc);
+
+        if (snap_before_nxt.ptr != nullptr && !crystal_active) {
+            boundary_cp cp;
+            cp.unit_id       = next_unit_id++;
+            cp.gen_idx       = (int32_t) gen_ids.size();
+            cp.abs_seq_len   = cur_pos - 1;
+            cp.reentry_tok   = nxt;
+            cp.rewind_count  = pos_rewind_counts[cp.gen_idx];
+            cp.snap          = std::move(snap_before_nxt);
+            cp.hidden_anchor.assign(h_t, h_t + n_embd);
+            stack.push_back(std::move(cp));
+            if ((int32_t) stack.size() > cfg.max_checkpoints) {
+                stack.erase(stack.begin() + 1); // preserve cp0 prompt boundary
+            }
+        }
+
+        const boundary_cp & latest_cp = stack.back();
+        cur_sc.tokens_since_t0 = (int32_t) gen_ids.size() - latest_cp.gen_idx;
+
+        const float * gdn_ptr = nullptr;
+        if (!gdn_feat.empty()) {
+            llama_recr_snap * ps = prev_recr_state.ptr;
+            llama_recr_state_features(ctx, 0, latest_cp.snap.ptr, &ps, gdn_feat.data(), (int32_t) gdn_feat.size());
+            if (ps != prev_recr_state.ptr) {
+                prev_recr_state.ptr = ps;
+            }
+            gdn_ptr = gdn_feat.data();
+        }
+
+        if (cooldown > 0) {
+            cooldown -= 1;
+        }
+
+        const auto ev = pantheon->step(sess, h_t, latest_cp.hidden_anchor.data(), gdn_ptr, cur_sc, in_think);
+
+        // 3a. Delphi continuous thinking-effort early closure
+        if (pantheon->has_delphi() && in_think && !crystal_active &&
+            think_end_id != LLAMA_TOKEN_NULL && (int32_t) gen_ids.size() >= eff_min_think) {
+            if (ev.delphi_triggered) {
+                close_think_armed = true;
+            }
+            if (close_think_armed && b_reason != nullptr &&
+                (std::strcmp(b_reason, "newline") == 0 || std::strcmp(b_reason, "paragraph") == 0)) {
+                in_think = false;
+                res.closed_think = true;
+                close_think_armed = false;
+                res.closed_by_delphi = true;
+                if (cfg.on_think_changed) {
+                    cfg.on_think_changed(false);
+                }
+
+                std::vector<llama_token> inj;
+                inj.push_back(think_end_id);
+                inj.insert(inj.end(), nl2_toks.begin(), nl2_toks.end());
+                for (llama_token itok : inj) {
+                    if (res.total_fwd_steps >= cfg.max_new || (int32_t) gen_ids.size() >= cfg.max_new) {
+                        break;
+                    }
+                    gen_ids.push_back(itok);
+                    gen_pieces.push_back(tok_to_piece_str(vocab, itok));
+                    llama_sampler_accept(smpl, itok);
+                    if (decode_one(ctx, itok, cur_pos) != 0) {
+                        res.finish_reason = "decode_error";
+                        break;
+                    }
+                    cur_pos += 1;
+                    res.total_fwd_steps += 1;
+                    if ((int32_t) cur_pos > res.peak_kv) {
+                        res.peak_kv = (int32_t) cur_pos;
+                    }
+                }
+                continue;
+            }
+        }
+
+        // 3b. Active t2 crystallization window -> confirm & rewind
+        if (crystal_active) {
+            const int32_t c_len = (int32_t) gen_ids.size() - crystal_t1_idx;
+            std::string real_so_far;
+            for (int32_t i = crystal_t1_idx; i < (int32_t) gen_pieces.size(); ++i) {
+                real_so_far += gen_pieces[(size_t) i];
+            }
+            if (cfg.require_confirm && !crystal_confirmed) {
+                if (llama_pantheon::detect_strict_contradiction(real_so_far)) {
+                    crystal_confirmed = true;
+                } else if (ev.onset_triggered && llama_pantheon::detect_lexical_backtrack(real_so_far)) {
+                    crystal_confirmed = true;
+                }
+            }
+
+            const bool substantive_ok = !cfg.require_substantive || llama_pantheon::has_substantive_realization(real_so_far);
+            const bool hit_boundary = c_len >= cfg.min_crystal_tokens && b_reason != nullptr &&
+                (std::strcmp(b_reason, "sentence") == 0 ||
+                 std::strcmp(b_reason, "newline")  == 0 ||
+                 std::strcmp(b_reason, "paragraph") == 0);
+            const bool c_end = (hit_boundary && (substantive_ok || (cfg.require_confirm && !crystal_confirmed && c_len >= 24)))
+                            || (c_len >= cfg.max_crystal_tokens);
+            if (c_end) {
+                crystal_active = false;
+                if ((cfg.require_confirm && !crystal_confirmed) || !substantive_ok) {
+                    cooldown = cfg.cooldown_tokens;
+                    continue;
+                }
+                boundary_cp * target = stack_select_target(crystal_t1_idx, crystal_depth);
+                if (target != nullptr && res.n_rewinds < eff_max_rewinds) {
+                    std::string pruned_txt;
+                    for (int32_t i = target->gen_idx; i < crystal_t1_idx && i < (int32_t) gen_pieces.size(); ++i) {
+                        pruned_txt += gen_pieces[(size_t) i];
+                    }
+                    const std::string fp = std::to_string(target->gen_idx) + ":" + make_fingerprint(pruned_txt);
+                    if (pruned_fingerprints.count(fp) > 0) {
+                        cooldown = cfg.cooldown_tokens;
+                        continue;
+                    }
+                    pruned_fingerprints.insert(fp);
+
+                    recr_snap_guard snap_t2(llama_recr_snap_capture(ctx, 0));
+                    const auto & alphas = pantheon->gdn_alphas();
+                    const bool ok_rw = llama_recr_rewind_blend(
+                        ctx, 0, target->abs_seq_len,
+                        target->snap.ptr, snap_t2.ptr,
+                        alphas.empty() ? nullptr : alphas.data(),
+                        (int32_t) alphas.size(),
+                        cfg.default_gdn_alpha,
+                        cfg.norm_preserve);
+                    if (ok_rw) {
+                        const int32_t     t_gen_idx   = target->gen_idx;
+                        const llama_pos   t_abs_len   = target->abs_seq_len;
+                        const llama_token re_tok      = target->reentry_tok;
+                        target->rewind_count += 1;
+                        pos_rewind_counts[t_gen_idx] = target->rewind_count;
+
+                        while (!stack.empty() && stack.back().gen_idx > t_gen_idx) {
+                            stack.pop_back();
+                        }
+                        gen_ids.resize((size_t) t_gen_idx);
+                        gen_pieces.resize((size_t) t_gen_idx);
+                        close_think_armed = false;
+                        prev_recr_state.reset();
+                        pantheon->on_rewind(sess);
+
+                        if (decode_one(ctx, re_tok, t_abs_len) != 0) {
+                            res.finish_reason = "decode_error";
+                            break;
+                        }
+                        cur_pos = t_abs_len + 1;
+                        res.total_fwd_steps += 1;
+                        res.n_rewinds += 1;
+                        cooldown = cfg.cooldown_tokens;
+                    }
+                }
+            }
+            continue;
+        }
+
+        // 3c. Query primary strict_pre supervisor
+        if (in_think && cooldown == 0 && res.n_rewinds < eff_max_rewinds && ev.pre_triggered) {
+            crystal_active    = true;
+            crystal_confirmed = false;
+            crystal_t1_idx    = (int32_t) gen_ids.size();
+            crystal_depth     = ev.pre_depth;
+        }
+    }
+
+    llama_sampler_free(smpl);
+
+    res.tokens = std::move(gen_ids);
+    for (const auto & p : gen_pieces) {
+        res.text += p;
+    }
+    const auto t_end = std::chrono::steady_clock::now();
+    res.elapsed_ms = std::chrono::duration<double, std::milli>(t_end - t_start).count();
+    return res;
 }
