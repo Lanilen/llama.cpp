@@ -480,6 +480,8 @@ if (NOT LLAMA_USE_SYSTEM_GGML)
 endif()
 
 llama_build(test-export-graph-ops.cpp)
+llama_build_and_test(test-pantheon.cpp LABEL "behavior" LINK llama)
+target_include_directories(test-pantheon PRIVATE ${CMAKE_SOURCE_DIR}/src)
 if (TARGET gguf-model-data)
     target_link_libraries(test-export-graph-ops PRIVATE gguf-model-data)
     target_compile_definitions(test-export-graph-ops PRIVATE LLAMA_HF_FETCH)

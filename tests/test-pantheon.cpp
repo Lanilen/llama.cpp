@@ -1,0 +1,158 @@
+#include "llama-pantheon.h"
+
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <string>
+#include <vector>
+
+#define CHECK(cond) do { \
+    if (!(cond)) { \
+        std::fprintf(stderr, "CHECK FAILED at %s:%d: %s\n", __FILE__, __LINE__, #cond); \
+        std::exit(1); \
+    } \
+} while (0)
+
+static void test_gdn_norm_preserved_blend() {
+    const int32_t n_heads = 2;
+    const int32_t elems   = 4;
+    const float s0[8]     = { 3.0f, 4.0f, 0.0f, 0.0f,  1.0f, 2.0f, 2.0f, 0.0f }; // head norms: 5.0, 3.0
+    const float s2[8]     = { 0.0f, 0.0f, 6.0f, 8.0f, -2.0f, 0.0f, 0.0f, 0.0f };
+    const float alphas[2] = { 0.0f, 0.85f };
+    float out[8]          = {};
+
+    llama_pantheon::blend_gdn_norm_preserved(s0, s2, alphas, n_heads, elems, 0.5f, true, out);
+
+    // Head 0 (alpha=0): exact copy of s0
+    for (int i = 0; i < 4; ++i) {
+        CHECK(std::fabs(out[i] - s0[i]) < 1e-6f);
+    }
+    // Head 1 (alpha=0.85): Frobenius norm strictly preserved to norm(s0[4..7]) == 3.0
+    double sq = 0.0;
+    for (int i = 4; i < 8; ++i) {
+        sq += (double) out[i] * (double) out[i];
+    }
+    CHECK(std::fabs(std::sqrt(sq) - 3.0) < 1e-5);
+    std::printf("  [PASS] test_gdn_norm_preserved_blend\n");
+}
+
+static void test_lexical_helpers() {
+    CHECK(llama_pantheon::detect_strict_contradiction("Wait, no, that gives 12 instead of 7."));
+    CHECK(!llama_pantheon::detect_strict_contradiction("Let me double-check the arithmetic."));
+    CHECK(llama_pantheon::detect_lexical_backtrack("Let me double-check the arithmetic."));
+    CHECK(llama_pantheon::has_substantive_realization("Wait, no, x = 12 + 5 * 3 gives 27."));
+    CHECK(!llama_pantheon::has_substantive_realization("Wait, hold on, let me think carefully again."));
+    CHECK(std::strcmp(llama_pantheon::classify_boundary("foo\n", "\n"), "paragraph") == 0);
+    CHECK(std::strcmp(llama_pantheon::classify_boundary("foo", "\n"), "newline") == 0);
+    CHECK(std::strcmp(llama_pantheon::classify_boundary("end.", " "), "sentence") == 0);
+    std::printf("  [PASS] test_lexical_helpers\n");
+}
+
+// Optional exact numerical parity test against PyTorch `pantheon` on a real exported GGUF sidecar.
+// Binary reference layout (little-endian):
+//   int32_t d_model, gdn_dim, n_steps, n_experts
+//   float   anchor[d_model]
+//   float   ref_route_w[n_experts]
+//   int32_t ref_min_think_med, ref_max_rewinds
+//   For each step t in 0..n_steps-1:
+//     float   h_t[d_model], h_t0[d_model], gdn_feat[gdn_dim], scalars[6]
+//     float   ref_pre_prob, ref_onset_prob, ref_delphi_prob
+//     int32_t ref_pre_depth
+static void test_gguf_parity(const std::string & gguf_path, const std::string & ref_path) {
+    auto pan = llama_pantheon::load(gguf_path);
+    CHECK(pan != nullptr);
+
+    if (ref_path.empty()) {
+        std::printf("  [PASS] loaded GGUF '%s' (experts=%zu, gdn_gates=%zu)\n",
+            gguf_path.c_str(), pan->experts().size(), pan->gdn_alphas().size());
+        return;
+    }
+
+    FILE * fp = std::fopen(ref_path.c_str(), "rb");
+    CHECK(fp != nullptr);
+    int32_t hdr[4] = {};
+    CHECK(std::fread(hdr, sizeof(int32_t), 4, fp) == 4);
+    const int32_t d_model   = hdr[0];
+    const int32_t gdn_dim   = hdr[1];
+    const int32_t n_steps   = hdr[2];
+    const int32_t n_experts = hdr[3];
+    CHECK(d_model == pan->d_model());
+    CHECK(gdn_dim == pan->gdn_dim());
+    CHECK(n_experts == (int32_t) pan->experts().size());
+
+    std::vector<float> anchor((size_t) d_model);
+    std::vector<float> ref_rw((size_t) n_experts);
+    int32_t ref_meta[2] = {};
+    CHECK(std::fread(anchor.data(), sizeof(float), (size_t) d_model, fp) == (size_t) d_model);
+    CHECK(std::fread(ref_rw.data(), sizeof(float), (size_t) n_experts, fp) == (size_t) n_experts);
+    CHECK(std::fread(ref_meta, sizeof(int32_t), 2, fp) == 2);
+
+    auto sess = pan->new_session(LLAMA_PANTHEON_EFFORT_MEDIUM);
+    pan->reset_session(sess, anchor.data());
+
+    float max_rw_diff = 0.0f;
+    for (int32_t i = 0; i < n_experts; ++i) {
+        max_rw_diff = std::max(max_rw_diff, std::fabs(pan->route_weights(sess)[(size_t) i] - ref_rw[(size_t) i]));
+    }
+    CHECK(max_rw_diff < 1e-4f);
+    CHECK(pan->eff_min_think_tokens(sess) == ref_meta[0]);
+    CHECK(pan->eff_max_rewinds(sess) == ref_meta[1]);
+
+    float max_pre_diff = 0.0f, max_onset_diff = 0.0f, max_delphi_diff = 0.0f;
+    std::vector<float> h_t((size_t) d_model), h_t0((size_t) d_model), gdn((size_t) gdn_dim);
+    float sc_raw[6] = {};
+    for (int32_t t = 0; t < n_steps; ++t) {
+        CHECK(std::fread(h_t.data(), sizeof(float), (size_t) d_model, fp) == (size_t) d_model);
+        CHECK(std::fread(h_t0.data(), sizeof(float), (size_t) d_model, fp) == (size_t) d_model);
+        if (gdn_dim > 0) {
+            CHECK(std::fread(gdn.data(), sizeof(float), (size_t) gdn_dim, fp) == (size_t) gdn_dim);
+        }
+        CHECK(std::fread(sc_raw, sizeof(float), 6, fp) == 6);
+        float ref_probs[3] = {};
+        int32_t ref_depth  = 0;
+        CHECK(std::fread(ref_probs, sizeof(float), 3, fp) == 3);
+        CHECK(std::fread(&ref_depth, sizeof(int32_t), 1, fp) == 1);
+
+        llama_pantheon_step_scalars sc;
+        sc.tokens_since_t0 = (int32_t) std::lround(std::expm1(sc_raw[0]));
+        sc.entropy         = sc_raw[1];
+        sc.top1_prob       = sc_raw[2];
+        sc.margin          = sc_raw[3];
+        sc.halt_prob       = sc_raw[4];
+        sc.step_norm       = sc_raw[5];
+
+        const auto out = pan->step(sess, h_t.data(), h_t0.data(), gdn_dim > 0 ? gdn.data() : nullptr, sc, true);
+        max_pre_diff    = std::max(max_pre_diff,    std::fabs(out.pre_prob    - ref_probs[0]));
+        max_onset_diff  = std::max(max_onset_diff,  std::fabs(out.onset_prob  - ref_probs[1]));
+        max_delphi_diff = std::max(max_delphi_diff, std::fabs(out.delphi_prob - ref_probs[2]));
+        CHECK(out.pre_depth == ref_depth);
+    }
+    std::fclose(fp);
+
+    CHECK(max_pre_diff < 1e-4f);
+    CHECK(max_onset_diff < 1e-4f);
+    CHECK(max_delphi_diff < 1e-4f);
+    std::printf("  [PASS] test_gguf_parity (%d steps): max_diff route=%.2e pre=%.2e onset=%.2e delphi=%.2e\n",
+        n_steps, max_rw_diff, max_pre_diff, max_onset_diff, max_delphi_diff);
+}
+
+int main(int argc, char ** argv) {
+    test_gdn_norm_preserved_blend();
+    test_lexical_helpers();
+
+    std::string gguf_path;
+    std::string ref_path;
+    for (int i = 1; i + 1 < argc; ++i) {
+        if (std::strcmp(argv[i], "--gguf") == 0) {
+            gguf_path = argv[++i];
+        } else if (std::strcmp(argv[i], "--ref") == 0) {
+            ref_path = argv[++i];
+        }
+    }
+    if (!gguf_path.empty()) {
+        test_gguf_parity(gguf_path, ref_path);
+    }
+    std::printf("test-pantheon: ALL PASSED\n");
+    return 0;
+}
