@@ -162,8 +162,10 @@ struct llama_context {
     bool    loop_load(const std::string & path);
     void    loop_set_config(const llama_loop_config & cfg);
     void    loop_set_in_think(bool in_think);
-    int32_t loop_last_passes()  const { return loop_last_passes_val; }
-    bool    loop_last_skipped() const { return loop_last_skipped_val; }
+    int32_t loop_last_passes()    const { return loop_last_passes_val; }
+    bool    loop_last_skipped()   const { return loop_last_skipped_val; }
+    float   loop_last_halt_prob() const { return loop_last_halt_prob_val; }
+    float   loop_last_step_norm() const { return loop_last_step_norm_val; }
 
     // process a single ubatch with a specific graph type
     // if memory_context is provided, it will be applied first to the context's memory
@@ -669,8 +671,59 @@ private:
     // Recurrent-depth loop sidecar (declared after `backends` so device buffers are freed before backends)
     llama_loop_config           loop_cfg;
     llama_loop_exec_state       loop_state_cur;
-    bool                        loop_in_think         = false;
-    int32_t                     loop_last_passes_val  = 1;
-    bool                        loop_last_skipped_val = false;
+    bool                        loop_in_think           = false;
+    int32_t                     loop_last_passes_val    = 1;
+    bool                        loop_last_skipped_val   = false;
+    float                       loop_last_halt_prob_val = 0.0f;
+    float                       loop_last_step_norm_val = 0.0f;
     std::unique_ptr<llama_loop> loop_adapter;
+
+    // Persistent on-GPU snapshot buffers for shared_gdn single-committed-state core passes
+    // (eliminates per-token 12 MiB host mmap + PCIe bounce on 9B models)
+    struct loop_recr_snap_state {
+        ggml_context_ptr                 ctx;
+        ggml_backend_buffer_ptr          buf;
+        std::vector<const ggml_tensor *> live_src;
+        std::vector<ggml_tensor *>       live_dst;
+        std::vector<const ggml_tensor *> snap_src;
+        std::vector<ggml_tensor *>       snap_dst;
+        const void *                     bound_mr   = nullptr;
+        int32_t                          core_start = -1;
+        int32_t                          core_end   = -1;
+        void clear() {
+            live_src.clear();
+            live_dst.clear();
+            snap_src.clear();
+            snap_dst.clear();
+            buf.reset();
+            ctx.reset();
+            bound_mr   = nullptr;
+            core_start = -1;
+            core_end   = -1;
+        }
+    };
+    loop_recr_snap_state loop_recr_snap;
+
+    // Per-phase cached schedulers & graphs for single-token recurrent-loop decode (eliminates
+    // 4-5x/token build_graph + sched_alloc_graph rebuilds)
+    struct loop_phase_slot {
+        llama_loop_phase       phase       = LLAMA_LOOP_PHASE_FULL;
+        int32_t                pi          = -1;
+        int32_t                ri          = 0;
+        bool                   coda_on     = false;
+        uint32_t               n_tokens    = 0;
+        bool                   has_outputs = false;
+        bool                   active      = false;
+        ggml_backend_sched_ptr sched;
+        llm_graph_result_ptr   res;
+    };
+    std::vector<loop_phase_slot> loop_phase_slots;
+
+    // Persistent host scratch buffers for process_ubatch_loop
+    std::vector<float> loop_buf_anchor;
+    std::vector<float> loop_buf_m0;
+    std::vector<float> loop_buf_m_final;
+    std::vector<float> loop_buf_m_prev;
+    std::vector<float> loop_buf_m_before;
+    std::vector<float> loop_buf_m_p;
 };

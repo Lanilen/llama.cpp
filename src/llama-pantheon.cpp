@@ -410,11 +410,21 @@ void layernorm_vec(const float * x, const float * w, const float * b, int32_t d,
 }
 
 // W is row-major [out_dim, in_dim]
-void linear_vec(const float * x, const float * W, const float * b, int32_t in_dim, int32_t out_dim, float * out) {
+void linear_vec(const float * __restrict__ x, const float * __restrict__ W, const float * __restrict__ b, int32_t in_dim, int32_t out_dim, float * __restrict__ out) {
     for (int32_t o = 0; o < out_dim; ++o) {
-        const float * wrow = W + (size_t) o * (size_t) in_dim;
-        float acc = b ? b[o] : 0.0f;
-        for (int32_t i = 0; i < in_dim; ++i) {
+        const float * __restrict__ wrow = W + (size_t) o * (size_t) in_dim;
+        float a0 = b ? b[o] : 0.0f;
+        float a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+        int32_t i = 0;
+        const int32_t n4 = in_dim & ~3;
+        for (; i < n4; i += 4) {
+            a0 += wrow[i + 0] * x[i + 0];
+            a1 += wrow[i + 1] * x[i + 1];
+            a2 += wrow[i + 2] * x[i + 2];
+            a3 += wrow[i + 3] * x[i + 3];
+        }
+        float acc = (a0 + a1) + (a2 + a3);
+        for (; i < in_dim; ++i) {
             acc += wrow[i] * x[i];
         }
         out[o] = acc;
@@ -449,23 +459,24 @@ struct expert_weights {
             std::vector<float> & gru_h,
             float & out_pull_logit,
             std::vector<float> & out_depth_logits) const {
-        std::vector<float> dh((size_t) d_model);
+        thread_local std::vector<float> dh, nh, ndh, feat, gzero, x, gi, gh;
+        dh.resize((size_t) d_model);
         for (int32_t i = 0; i < d_model; ++i) {
             dh[(size_t) i] = h_t[i] - h_t0[i];
         }
 
-        std::vector<float> nh((size_t) d_model), ndh((size_t) d_model);
+        nh.resize((size_t) d_model);
+        ndh.resize((size_t) d_model);
         rmsnorm_vec(h_t, norm_h.data(), d_model, nh.data());
         rmsnorm_vec(dh.data(), norm_dh.data(), d_model, ndh.data());
 
         const int32_t in_dim = 2 * bottleneck + gdn_dim + scalar_dim;
-        std::vector<float> feat((size_t) in_dim, 0.0f);
+        feat.resize((size_t) in_dim);
         linear_vec(nh.data(),  proj_h_w.data(),  proj_h_b.data(),  d_model, bottleneck, feat.data());
         linear_vec(ndh.data(), proj_dh_w.data(), proj_dh_b.data(), d_model, bottleneck, feat.data() + bottleneck);
 
         int32_t off = 2 * bottleneck;
         if (gdn_dim > 0) {
-            std::vector<float> gzero;
             const float * gsrc = gdn_feat;
             if (!gsrc) {
                 gzero.assign((size_t) gdn_dim, 0.0f);
@@ -476,7 +487,7 @@ struct expert_weights {
         }
         layernorm_vec(sc_feat, norm_sc_w.data(), norm_sc_b.data(), scalar_dim, feat.data() + off);
 
-        std::vector<float> x((size_t) hidden);
+        x.resize((size_t) hidden);
         linear_vec(feat.data(), fc1_w.data(), fc1_b.data(), in_dim, hidden, x.data());
         for (int32_t i = 0; i < hidden; ++i) {
             x[(size_t) i] = fast_silu(x[(size_t) i]);
@@ -487,7 +498,8 @@ struct expert_weights {
                 gru_h.assign((size_t) hidden, 0.0f);
             }
             const int32_t H = hidden;
-            std::vector<float> gi((size_t) (3 * H)), gh((size_t) (3 * H));
+            gi.resize((size_t) (3 * H));
+            gh.resize((size_t) (3 * H));
             linear_vec(x.data(),     gru_w_ih.data(), gru_b_ih.data(), H, 3 * H, gi.data());
             linear_vec(gru_h.data(), gru_w_hh.data(), gru_b_hh.data(), H, 3 * H, gh.data());
             for (int32_t i = 0; i < H; ++i) {
@@ -1833,7 +1845,19 @@ llama_pantheon_gen_result llama_pantheon_generate(
             res.peak_kv = (int32_t) cur_pos;
         }
 
-        if (cfg.on_step_telemetry) {
+        if (cfg.on_step_telemetry_full) {
+            int32_t passes = 1;
+            bool    skipped = false;
+            float   hp = 0.0f;
+            float   sn = 0.0f;
+            cfg.on_step_telemetry_full(passes, skipped, hp, sn);
+            res.sum_passes += passes;
+            if (skipped) {
+                res.n_t1_skips += 1;
+            }
+            cur_sc.halt_prob = hp;
+            cur_sc.step_norm = sn;
+        } else if (cfg.on_step_telemetry) {
             int32_t passes = 1;
             bool    skipped = false;
             cfg.on_step_telemetry(passes, skipped);

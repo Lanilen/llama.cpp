@@ -175,9 +175,11 @@ int main(int argc, char ** argv) {
             gcfg.on_think_changed = [ctx](bool in_think) {
                 llama_loop_set_in_think(ctx, in_think);
             };
-            gcfg.on_step_telemetry = [ctx](int32_t & passes, bool & skipped) {
-                passes  = llama_loop_last_passes(ctx);
-                skipped = llama_loop_last_skipped(ctx);
+            gcfg.on_step_telemetry_full = [ctx](int32_t & passes, bool & skipped, float & halt_prob, float & step_norm) {
+                passes    = llama_loop_last_passes(ctx);
+                skipped   = llama_loop_last_skipped(ctx);
+                halt_prob = llama_loop_last_halt_prob(ctx);
+                step_norm = llama_loop_last_step_norm(ctx);
             };
         }
 

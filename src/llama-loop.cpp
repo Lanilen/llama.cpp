@@ -43,11 +43,21 @@ void rmsnorm_vec(const float * x, const float * w, int32_t d, float * out, float
 }
 
 // W is row-major [out_dim, in_dim]
-void linear_vec(const float * x, const float * W, const float * b, int32_t in_dim, int32_t out_dim, float * out) {
+void linear_vec(const float * __restrict__ x, const float * __restrict__ W, const float * __restrict__ b, int32_t in_dim, int32_t out_dim, float * __restrict__ out) {
     for (int32_t o = 0; o < out_dim; ++o) {
-        const float * wrow = W + (size_t) o * (size_t) in_dim;
-        float acc = b ? b[o] : 0.0f;
-        for (int32_t i = 0; i < in_dim; ++i) {
+        const float * __restrict__ wrow = W + (size_t) o * (size_t) in_dim;
+        float a0 = b ? b[o] : 0.0f;
+        float a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+        int32_t i = 0;
+        const int32_t n4 = in_dim & ~3;
+        for (; i < n4; i += 4) {
+            a0 += wrow[i + 0] * x[i + 0];
+            a1 += wrow[i + 1] * x[i + 1];
+            a2 += wrow[i + 2] * x[i + 2];
+            a3 += wrow[i + 3] * x[i + 3];
+        }
+        float acc = (a0 + a1) + (a2 + a3);
+        for (; i < in_dim; ++i) {
             acc += wrow[i] * x[i];
         }
         out[o] = acc;
@@ -400,7 +410,8 @@ float llama_loop::eval_skip_gate(const float * m0, const float * anchor) const {
         return 0.0f;
     }
     const int32_t d = m.d_model;
-    std::vector<float> dm((size_t) d);
+    thread_local std::vector<float> dm, feat, h;
+    dm.resize((size_t) d);
     double m_sq = 0.0, a_sq = 0.0, d_sq = 0.0, dot = 0.0;
     for (int32_t i = 0; i < d; ++i) {
         const double mv = m0[i];
@@ -418,14 +429,14 @@ float llama_loop::eval_skip_gate(const float * m0, const float * anchor) const {
     const double cos_v     = dot / (m_norm * a_norm);
     const double rms_m     = std::sqrt(m_sq / (double) d + 1e-6);
 
-    std::vector<float> feat((size_t) (2 * d + 3));
+    feat.resize((size_t) (2 * d + 3));
     rmsnorm_vec(m0,        m.s_norm_m.data(), d, feat.data());
     rmsnorm_vec(dm.data(), m.s_norm_d.data(), d, feat.data() + d);
     feat[(size_t) (2 * d + 0)] = (float) std::log(rel_shift + 1e-4);
     feat[(size_t) (2 * d + 1)] = (float) cos_v;
     feat[(size_t) (2 * d + 2)] = (float) std::log(rms_m + 1e-4);
 
-    std::vector<float> h((size_t) m.skip_hidden);
+    h.resize((size_t) m.skip_hidden);
     linear_vec(feat.data(), m.s_fc1_w.data(), m.s_fc1_b.data(), 2 * d + 3, m.skip_hidden, h.data());
     for (int32_t i = 0; i < m.skip_hidden; ++i) {
         h[(size_t) i] = fast_silu(h[(size_t) i]);
@@ -439,7 +450,8 @@ llama_loop_halt_out llama_loop::eval_halt_head(const float * m_p, const float * 
     const auto & m = *pimpl;
     llama_loop_halt_out out;
     const int32_t d = m.d_model;
-    std::vector<float> dm((size_t) d);
+    thread_local std::vector<float> dm, feat, h;
+    dm.resize((size_t) d);
     double mp_sq = 0.0, d_sq = 0.0;
     for (int32_t i = 0; i < d; ++i) {
         const double mv = m_p[i];
@@ -454,12 +466,12 @@ llama_loop_halt_out llama_loop::eval_halt_head(const float * m_p, const float * 
         return out;
     }
     const int32_t slot = std::clamp(pi, 0, m.slots - 1);
-    std::vector<float> feat((size_t) (2 * d + 1));
+    feat.resize((size_t) (2 * d + 1));
     rmsnorm_vec(m_p,       m.h_norm_m.data(), d, feat.data());
     rmsnorm_vec(dm.data(), m.h_norm_d.data(), d, feat.data() + d);
     feat[(size_t) (2 * d)] = (float) std::log(sn + 1e-4);
 
-    std::vector<float> h((size_t) m.halt_hidden);
+    h.resize((size_t) m.halt_hidden);
     linear_vec(feat.data(), m.h_fc1_w.data(), m.h_fc1_b.data(), 2 * d + 1, m.halt_hidden, h.data());
     for (int32_t i = 0; i < m.halt_hidden; ++i) {
         h[(size_t) i] = fast_silu(h[(size_t) i]);
