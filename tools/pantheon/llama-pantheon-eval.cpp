@@ -52,7 +52,13 @@ int main(int argc, char ** argv) {
     float       rw_temp_val      = 0.4f;
     int32_t     rw_temp_window   = 1024;
     int32_t     rw_temp_min_rw   = 3;
-    float       rw_temp_burst_fr = 0.25f;
+    float       rw_temp_burst_fr     = 0.25f;
+    bool        rw_temp_cool_think   = false;
+    float       delphi_veto_thr      = -1.0f;
+    int32_t     delphi_veto_max      = 2;
+    int32_t     delphi_veto_max_tok  = 4096;
+    float       delphi_veto_temp     = 0.0f;
+    std::string delphi_veto_text     = "\nDelphi demands I double-check my thinking.\n";
 
     std::vector<char *> fwd_argv;
     fwd_argv.push_back(argv[0]);
@@ -73,6 +79,18 @@ int main(int argc, char ** argv) {
             rw_temp_min_rw = std::atoi(argv[++i]);
         } else if (std::strcmp(argv[i], "--rw-temp-burst-frac") == 0 && i + 1 < argc) {
             rw_temp_burst_fr = (float) std::atof(argv[++i]);
+        } else if (std::strcmp(argv[i], "--rw-temp-cool-after-think") == 0) {
+            rw_temp_cool_think = true;
+        } else if (std::strcmp(argv[i], "--delphi-veto-thr") == 0 && i + 1 < argc) {
+            delphi_veto_thr = (float) std::atof(argv[++i]);
+        } else if (std::strcmp(argv[i], "--delphi-veto-max") == 0 && i + 1 < argc) {
+            delphi_veto_max = std::atoi(argv[++i]);
+        } else if (std::strcmp(argv[i], "--delphi-veto-max-tok") == 0 && i + 1 < argc) {
+            delphi_veto_max_tok = std::atoi(argv[++i]);
+        } else if (std::strcmp(argv[i], "--delphi-veto-temp-bump") == 0 && i + 1 < argc) {
+            delphi_veto_temp = (float) std::atof(argv[++i]);
+        } else if (std::strcmp(argv[i], "--delphi-veto-text") == 0 && i + 1 < argc) {
+            delphi_veto_text = argv[++i];
         } else {
             fwd_argv.push_back(argv[i]);
         }
@@ -165,11 +183,17 @@ int main(int argc, char ** argv) {
         gcfg.top_k            = item.value("top_k", params.sampling.top_k);
         gcfg.presence_penalty   = item.value("presence_penalty", params.sampling.penalty_present);
         gcfg.seed               = (uint32_t) item.value("seed", (int) params.sampling.seed);
-        gcfg.rw_temp_mode       = parse_rw_temp_mode(rw_temp_mode_str);
-        gcfg.rw_temp_val        = rw_temp_val;
-        gcfg.rw_temp_window     = rw_temp_window;
-        gcfg.rw_temp_min_rw     = rw_temp_min_rw;
-        gcfg.rw_temp_burst_frac = rw_temp_burst_fr;
+        gcfg.rw_temp_mode             = parse_rw_temp_mode(rw_temp_mode_str);
+        gcfg.rw_temp_val              = rw_temp_val;
+        gcfg.rw_temp_window           = rw_temp_window;
+        gcfg.rw_temp_min_rw           = rw_temp_min_rw;
+        gcfg.rw_temp_burst_frac       = rw_temp_burst_fr;
+        gcfg.rw_temp_cool_after_think = rw_temp_cool_think;
+        gcfg.delphi_veto_thr          = delphi_veto_thr;
+        gcfg.delphi_veto_max          = delphi_veto_max;
+        gcfg.delphi_veto_max_tok      = delphi_veto_max_tok;
+        gcfg.delphi_veto_temp_bump    = delphi_veto_temp;
+        gcfg.delphi_veto_text         = delphi_veto_text;
 
         const auto gres = llama_pantheon_generate(ctx, model, pantheon.get(), prompt_toks, gcfg);
         const double tok_s = gres.elapsed_ms > 0.0 ? (1000.0 * (double) gres.total_fwd_steps / gres.elapsed_ms) : 0.0;
@@ -187,9 +211,14 @@ int main(int argc, char ** argv) {
         rec["peak_kv"]          = gres.peak_kv;
         rec["n_rewinds"]        = gres.n_rewinds;
         rec["temp_bump_steps"]  = gres.n_temp_bump_steps;
-        rec["closed_think"]     = gres.closed_think;
-        rec["closed_by_delphi"] = gres.closed_by_delphi;
-        rec["top_domain"]       = gres.top_domain;
+        rec["closed_think"]      = gres.closed_think;
+        rec["closed_by_delphi"]  = gres.closed_by_delphi;
+        rec["close_delphi_prob"] = gres.close_delphi_prob;
+        rec["n_delphi_vetoes"]   = gres.n_delphi_vetoes;
+        if (!gres.delphi_veto_probs.empty()) {
+            rec["delphi_veto_probs"] = gres.delphi_veto_probs;
+        }
+        rec["top_domain"]        = gres.top_domain;
         rec["eff_min_think"]    = gres.eff_min_think;
         rec["eff_max_rewinds"]  = gres.eff_max_rewinds;
         rec["avg_passes"]       = avg_p;
@@ -201,9 +230,10 @@ int main(int argc, char ** argv) {
         out.flush();
         n_run++;
 
-        std::fprintf(stderr, "[pantheon-eval] #%d id=%s tok=%d fwd=%d rw=%d delphi=%d dom=%s avgP=%.2f %.1f tok/s\n",
+        std::fprintf(stderr, "[pantheon-eval] #%d id=%s tok=%d fwd=%d rw=%d delphi=%d veto=%d dprob=%.2f dom=%s avgP=%.2f %.1f tok/s\n",
                 n_run + n_skip, id_str.c_str(), (int) gres.tokens.size(), gres.total_fwd_steps,
-                gres.n_rewinds, (int) gres.closed_by_delphi, gres.top_domain.c_str(), avg_p, tok_s);
+                gres.n_rewinds, (int) gres.closed_by_delphi, gres.n_delphi_vetoes, gres.close_delphi_prob,
+                gres.top_domain.c_str(), avg_p, tok_s);
     }
 
     std::fprintf(stderr, "[pantheon-eval] done: ran=%d skipped=%d\n", n_run, n_skip);

@@ -144,12 +144,18 @@ struct llama_pantheon_gen_config {
     int32_t                     top_k                = 20;
     float                       presence_penalty     = 0.0f;
     uint32_t                    seed                 = 42;
-    llama_pantheon_rw_temp_mode rw_temp_mode         = LLAMA_PANTHEON_RW_TEMP_OFF;
-    float                       rw_temp_val          = 0.4f;
-    int32_t                     rw_temp_window       = 1024;
-    int32_t                     rw_temp_min_rw       = 3;
-    float                       rw_temp_burst_frac   = 0.25f;
-    int32_t                     max_checkpoints      = 32;
+    llama_pantheon_rw_temp_mode rw_temp_mode             = LLAMA_PANTHEON_RW_TEMP_OFF;
+    float                       rw_temp_val              = 0.4f;
+    int32_t                     rw_temp_window           = 1024;
+    int32_t                     rw_temp_min_rw           = 3;
+    float                       rw_temp_burst_frac       = 0.25f;
+    bool                        rw_temp_cool_after_think = false;
+    float                       delphi_veto_thr          = -1.0f;
+    int32_t                     delphi_veto_max          = 2;
+    int32_t                     delphi_veto_max_tok      = 4096;
+    float                       delphi_veto_temp_bump    = 0.0f;
+    std::string                 delphi_veto_text         = "\nDelphi demands I double-check my thinking.\n";
+    int32_t                     max_checkpoints          = 32;
     int32_t                     min_rewind_tokens    = 20;
     int32_t                     max_rewinds_per_unit = 2;
     int32_t                     cooldown_tokens      = 24;
@@ -176,9 +182,12 @@ struct llama_pantheon_gen_result {
     int32_t                  peak_kv          = 0;
     int32_t                  sum_passes       = 0;
     int32_t                  n_t1_skips       = 0;
-    bool                     closed_by_delphi = false;
-    bool                     closed_think     = false;
-    double                   elapsed_ms       = 0.0;
+    bool                     closed_by_delphi  = false;
+    bool                     closed_think      = false;
+    float                    close_delphi_prob = -1.0f;
+    int32_t                  n_delphi_vetoes   = 0;
+    std::vector<float>       delphi_veto_probs;
+    double                   elapsed_ms        = 0.0;
 };
 
 llama_pantheon_gen_result llama_pantheon_generate(

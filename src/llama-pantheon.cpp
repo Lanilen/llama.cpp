@@ -1587,6 +1587,10 @@ llama_pantheon_gen_result llama_pantheon_generate(
     if (nl2_toks.empty()) {
         nl2_toks = encode_simple(vocab, "\n");
     }
+    std::vector<llama_token> veto_toks;
+    if (cfg.delphi_veto_thr > 0.0f && !cfg.delphi_veto_text.empty()) {
+        veto_toks = encode_simple(vocab, cfg.delphi_veto_text);
+    }
 
     // Build sampler chain helper (supports dynamic rewind-temperature switching without breaking penalties/RNG)
     auto make_sampler = [&](float t, uint32_t seed_val, const std::vector<llama_token> * replay_toks) -> llama_sampler * {
@@ -1743,7 +1747,10 @@ llama_pantheon_gen_result llama_pantheon_generate(
     std::unordered_map<int32_t, int32_t> pos_rewind_counts;
     std::unordered_set<std::string>      pruned_fingerprints;
     std::vector<int32_t>                 rw_fwd_steps;
-    int32_t                              burst_remaining = 0;
+    int32_t                              burst_remaining  = 0;
+    float                                last_delphi_prob = -1.0f;
+    const bool                           dyn_temp_enabled = use_pantheon &&
+        (cfg.rw_temp_mode != LLAMA_PANTHEON_RW_TEMP_OFF || cfg.delphi_veto_temp_bump > 0.0f);
     llama_pantheon_step_scalars          cur_sc;
     if (use_pantheon) {
         compute_logit_scalars(llama_get_logits_ith(ctx, -1), n_vocab, cur_sc);
@@ -1753,8 +1760,8 @@ llama_pantheon_gen_result llama_pantheon_generate(
 
     // 3. Autoregressive closed-loop generation
     while (res.total_fwd_steps < cfg.max_new && (int32_t) gen_ids.size() < cfg.max_new) {
-        // Dynamic rewind-triggered temperature schedule (defaults to cfg.temp when OFF)
-        if (use_pantheon && cfg.rw_temp_mode != LLAMA_PANTHEON_RW_TEMP_OFF) {
+        // Dynamic rewind-/veto-triggered temperature schedule (defaults to cfg.temp when OFF)
+        if (dyn_temp_enabled) {
             float want_temp = cfg.temp;
             if (cfg.rw_temp_mode == LLAMA_PANTHEON_RW_TEMP_WINDOW) {
                 int32_t rw_in_win = 0;
@@ -1780,6 +1787,12 @@ llama_pantheon_gen_result llama_pantheon_generate(
                     burst_remaining -= 1;
                 }
             }
+            if (res.n_delphi_vetoes > 0 && cfg.delphi_veto_temp_bump > 0.0f) {
+                want_temp = std::max(want_temp, cfg.temp + cfg.delphi_veto_temp_bump);
+            }
+            if (cfg.rw_temp_cool_after_think && !in_think) {
+                want_temp = cfg.temp;
+            }
             if (std::fabs(want_temp - active_temp) > 1e-4f) {
                 llama_sampler_free(smpl);
                 seed_epoch += 1;
@@ -1792,6 +1805,55 @@ llama_pantheon_gen_result llama_pantheon_generate(
         }
 
         const llama_token nxt = llama_sampler_sample(smpl, ctx, -1);
+
+        // Two-way Delphi veto: reject premature </think> when Delphi says thinking isn't done yet
+        if (use_pantheon && pantheon->has_delphi() && in_think &&
+            think_end_id != LLAMA_TOKEN_NULL && nxt == think_end_id &&
+            cfg.delphi_veto_thr > 0.0f &&
+            res.n_delphi_vetoes < cfg.delphi_veto_max &&
+            (int32_t) gen_ids.size() < cfg.delphi_veto_max_tok &&
+            last_delphi_prob >= 0.0f && last_delphi_prob < cfg.delphi_veto_thr &&
+            !veto_toks.empty()) {
+            res.n_delphi_vetoes += 1;
+            res.delphi_veto_probs.push_back(last_delphi_prob);
+            close_think_armed = false;
+            cooldown = std::max(cooldown, cfg.cooldown_tokens);
+            bool decode_err = false;
+            for (llama_token vtok : veto_toks) {
+                if (res.total_fwd_steps >= cfg.max_new || (int32_t) gen_ids.size() >= cfg.max_new) {
+                    break;
+                }
+                gen_ids.push_back(vtok);
+                gen_pieces.push_back(tok_to_piece_str(vocab, vtok));
+                llama_sampler_accept(smpl, vtok);
+                if (decode_one(ctx, vtok, cur_pos) != 0) {
+                    res.finish_reason = "decode_error";
+                    decode_err = true;
+                    break;
+                }
+                cur_pos += 1;
+                res.total_fwd_steps += 1;
+                if ((int32_t) cur_pos > res.peak_kv) {
+                    res.peak_kv = (int32_t) cur_pos;
+                }
+                if (cfg.on_step_telemetry) {
+                    int32_t passes = 1;
+                    bool    skipped = false;
+                    cfg.on_step_telemetry(passes, skipped);
+                    res.sum_passes += passes;
+                    if (skipped) {
+                        res.n_t1_skips += 1;
+                    }
+                } else {
+                    res.sum_passes += 1;
+                }
+            }
+            if (decode_err) {
+                break;
+            }
+            continue;
+        }
+
         llama_sampler_accept(smpl, nxt);
 
         if (llama_vocab_is_eog(vocab, nxt)) {
@@ -1812,6 +1874,7 @@ llama_pantheon_gen_result llama_pantheon_generate(
         if (think_end_id != LLAMA_TOKEN_NULL && nxt == think_end_id) {
             in_think = false;
             res.closed_think = true;
+            res.close_delphi_prob = last_delphi_prob;
             if (cfg.on_think_changed) {
                 cfg.on_think_changed(false);
             }
@@ -1889,6 +1952,9 @@ llama_pantheon_gen_result llama_pantheon_generate(
         }
 
         const auto ev = pantheon->step(sess, h_t, latest_cp.hidden_anchor.data(), gdn_ptr, cur_sc, in_think);
+        if (ev.delphi_prob >= 0.0f) {
+            last_delphi_prob = ev.delphi_prob;
+        }
 
         // 3a. Delphi continuous thinking-effort early closure
         if (pantheon->has_delphi() && in_think && !crystal_active &&
@@ -1902,6 +1968,7 @@ llama_pantheon_gen_result llama_pantheon_generate(
                 res.closed_think = true;
                 close_think_armed = false;
                 res.closed_by_delphi = true;
+                res.close_delphi_prob = last_delphi_prob;
                 if (cfg.on_think_changed) {
                     cfg.on_think_changed(false);
                 }
@@ -1994,6 +2061,7 @@ llama_pantheon_gen_result llama_pantheon_generate(
                         gen_ids.resize((size_t) t_gen_idx);
                         gen_pieces.resize((size_t) t_gen_idx);
                         close_think_armed = false;
+                        last_delphi_prob  = -1.0f;
                         prev_recr_state.reset();
                         gpu_feat.reset_prev();
                         pantheon->on_rewind(sess);
