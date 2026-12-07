@@ -37,10 +37,22 @@ static std::vector<llama_token> tokenize_prompt(const llama_vocab * vocab, const
     return toks;
 }
 
+static llama_pantheon_rw_temp_mode parse_rw_temp_mode(const std::string & s) {
+    if (s == "window") return LLAMA_PANTHEON_RW_TEMP_WINDOW;
+    if (s == "step")   return LLAMA_PANTHEON_RW_TEMP_STEP;
+    if (s == "burst")  return LLAMA_PANTHEON_RW_TEMP_BURST;
+    return LLAMA_PANTHEON_RW_TEMP_OFF;
+}
+
 int main(int argc, char ** argv) {
     std::string prompts_path;
     std::string out_path;
     int32_t     override_max_new = -1;
+    std::string rw_temp_mode_str = "off";
+    float       rw_temp_val      = 0.4f;
+    int32_t     rw_temp_window   = 1024;
+    int32_t     rw_temp_min_rw   = 3;
+    float       rw_temp_burst_fr = 0.25f;
 
     std::vector<char *> fwd_argv;
     fwd_argv.push_back(argv[0]);
@@ -51,6 +63,16 @@ int main(int argc, char ** argv) {
             out_path = argv[++i];
         } else if (std::strcmp(argv[i], "--max-new") == 0 && i + 1 < argc) {
             override_max_new = std::atoi(argv[++i]);
+        } else if (std::strcmp(argv[i], "--rw-temp-mode") == 0 && i + 1 < argc) {
+            rw_temp_mode_str = argv[++i];
+        } else if (std::strcmp(argv[i], "--rw-temp-val") == 0 && i + 1 < argc) {
+            rw_temp_val = (float) std::atof(argv[++i]);
+        } else if (std::strcmp(argv[i], "--rw-temp-window") == 0 && i + 1 < argc) {
+            rw_temp_window = std::atoi(argv[++i]);
+        } else if (std::strcmp(argv[i], "--rw-temp-min-rw") == 0 && i + 1 < argc) {
+            rw_temp_min_rw = std::atoi(argv[++i]);
+        } else if (std::strcmp(argv[i], "--rw-temp-burst-frac") == 0 && i + 1 < argc) {
+            rw_temp_burst_fr = (float) std::atof(argv[++i]);
         } else {
             fwd_argv.push_back(argv[i]);
         }
@@ -141,8 +163,13 @@ int main(int argc, char ** argv) {
         gcfg.temp             = item.value("temp", params.sampling.temp);
         gcfg.top_p            = item.value("top_p", params.sampling.top_p);
         gcfg.top_k            = item.value("top_k", params.sampling.top_k);
-        gcfg.presence_penalty = item.value("presence_penalty", params.sampling.penalty_present);
-        gcfg.seed             = (uint32_t) item.value("seed", (int) params.sampling.seed);
+        gcfg.presence_penalty   = item.value("presence_penalty", params.sampling.penalty_present);
+        gcfg.seed               = (uint32_t) item.value("seed", (int) params.sampling.seed);
+        gcfg.rw_temp_mode       = parse_rw_temp_mode(rw_temp_mode_str);
+        gcfg.rw_temp_val        = rw_temp_val;
+        gcfg.rw_temp_window     = rw_temp_window;
+        gcfg.rw_temp_min_rw     = rw_temp_min_rw;
+        gcfg.rw_temp_burst_frac = rw_temp_burst_fr;
 
         if (!params.loop_adapter_path.empty()) {
             gcfg.on_think_changed = [ctx](bool in_think) {
@@ -169,6 +196,7 @@ int main(int argc, char ** argv) {
         rec["total_fwd"]        = gres.total_fwd_steps;
         rec["peak_kv"]          = gres.peak_kv;
         rec["n_rewinds"]        = gres.n_rewinds;
+        rec["temp_bump_steps"]  = gres.n_temp_bump_steps;
         rec["closed_think"]     = gres.closed_think;
         rec["closed_by_delphi"] = gres.closed_by_delphi;
         rec["top_domain"]       = gres.top_domain;

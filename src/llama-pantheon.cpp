@@ -1588,29 +1588,41 @@ llama_pantheon_gen_result llama_pantheon_generate(
         nl2_toks = encode_simple(vocab, "\n");
     }
 
-    // Build sampler chain matching official HF / greedy config
-    llama_sampler_chain_params sparams = llama_sampler_chain_default_params();
-    llama_sampler * smpl = llama_sampler_chain_init(sparams);
-    if (cfg.presence_penalty > 0.0f) {
-        llama_sampler_chain_add(smpl, llama_sampler_init_penalties(
-            /*n_vocab=*/         n_vocab,
-            /*penalty_last_n=*/  -1,
-            /*penalty_repeat=*/  1.0f,
-            /*penalty_freq=*/    0.0f,
-            /*penalty_present=*/ cfg.presence_penalty));
-    }
-    if (cfg.temp <= 0.0f) {
-        llama_sampler_chain_add(smpl, llama_sampler_init_greedy());
-    } else {
-        if (cfg.top_k > 0) {
-            llama_sampler_chain_add(smpl, llama_sampler_init_top_k(cfg.top_k));
+    // Build sampler chain helper (supports dynamic rewind-temperature switching without breaking penalties/RNG)
+    auto make_sampler = [&](float t, uint32_t seed_val, const std::vector<llama_token> * replay_toks) -> llama_sampler * {
+        llama_sampler_chain_params sparams = llama_sampler_chain_default_params();
+        llama_sampler * s = llama_sampler_chain_init(sparams);
+        if (cfg.presence_penalty > 0.0f) {
+            llama_sampler_chain_add(s, llama_sampler_init_penalties(
+                /*n_vocab=*/         n_vocab,
+                /*penalty_last_n=*/  -1,
+                /*penalty_repeat=*/  1.0f,
+                /*penalty_freq=*/    0.0f,
+                /*penalty_present=*/ cfg.presence_penalty));
+            if (replay_toks) {
+                for (llama_token rt : *replay_toks) {
+                    llama_sampler_accept(s, rt);
+                }
+            }
         }
-        if (cfg.top_p < 1.0f) {
-            llama_sampler_chain_add(smpl, llama_sampler_init_top_p(cfg.top_p, 1));
+        if (t <= 0.0f) {
+            llama_sampler_chain_add(s, llama_sampler_init_greedy());
+        } else {
+            if (cfg.top_k > 0) {
+                llama_sampler_chain_add(s, llama_sampler_init_top_k(cfg.top_k));
+            }
+            if (cfg.top_p < 1.0f) {
+                llama_sampler_chain_add(s, llama_sampler_init_top_p(cfg.top_p, 1));
+            }
+            llama_sampler_chain_add(s, llama_sampler_init_temp(t));
+            llama_sampler_chain_add(s, llama_sampler_init_dist(seed_val));
         }
-        llama_sampler_chain_add(smpl, llama_sampler_init_temp(cfg.temp));
-        llama_sampler_chain_add(smpl, llama_sampler_init_dist(cfg.seed));
-    }
+        return s;
+    };
+
+    float    active_temp = cfg.temp;
+    uint32_t seed_epoch  = 0;
+    llama_sampler * smpl = make_sampler(active_temp, cfg.seed, nullptr);
 
     // Clear KV/recurrent cache for fresh sequence
     llama_memory_clear(llama_get_memory(ctx), true);
@@ -1730,6 +1742,8 @@ llama_pantheon_gen_result llama_pantheon_generate(
 
     std::unordered_map<int32_t, int32_t> pos_rewind_counts;
     std::unordered_set<std::string>      pruned_fingerprints;
+    std::vector<int32_t>                 rw_fwd_steps;
+    int32_t                              burst_remaining = 0;
     llama_pantheon_step_scalars          cur_sc;
     if (use_pantheon) {
         compute_logit_scalars(llama_get_logits_ith(ctx, -1), n_vocab, cur_sc);
@@ -1739,6 +1753,44 @@ llama_pantheon_gen_result llama_pantheon_generate(
 
     // 3. Autoregressive closed-loop generation
     while (res.total_fwd_steps < cfg.max_new && (int32_t) gen_ids.size() < cfg.max_new) {
+        // Dynamic rewind-triggered temperature schedule (defaults to cfg.temp when OFF)
+        if (use_pantheon && cfg.rw_temp_mode != LLAMA_PANTHEON_RW_TEMP_OFF) {
+            float want_temp = cfg.temp;
+            if (cfg.rw_temp_mode == LLAMA_PANTHEON_RW_TEMP_WINDOW) {
+                int32_t rw_in_win = 0;
+                for (int32_t s : rw_fwd_steps) {
+                    if ((res.total_fwd_steps - s) <= cfg.rw_temp_window) {
+                        rw_in_win += 1;
+                    }
+                }
+                if (rw_in_win >= cfg.rw_temp_min_rw) {
+                    want_temp = std::max(cfg.temp, cfg.rw_temp_val);
+                }
+            } else if (cfg.rw_temp_mode == LLAMA_PANTHEON_RW_TEMP_STEP) {
+                if (res.n_rewinds == 1) {
+                    want_temp = std::max(cfg.temp, std::min(0.1f, cfg.rw_temp_val));
+                } else if (res.n_rewinds == 2) {
+                    want_temp = std::max(cfg.temp, std::min(0.2f, cfg.rw_temp_val));
+                } else if (res.n_rewinds >= 3) {
+                    want_temp = std::max(cfg.temp, cfg.rw_temp_val);
+                }
+            } else if (cfg.rw_temp_mode == LLAMA_PANTHEON_RW_TEMP_BURST) {
+                if (burst_remaining > 0) {
+                    want_temp = std::max(cfg.temp, cfg.rw_temp_val);
+                    burst_remaining -= 1;
+                }
+            }
+            if (std::fabs(want_temp - active_temp) > 1e-4f) {
+                llama_sampler_free(smpl);
+                seed_epoch += 1;
+                active_temp = want_temp;
+                smpl = make_sampler(active_temp, cfg.seed + seed_epoch * 7919u, &gen_ids);
+            }
+            if (active_temp > cfg.temp + 1e-4f) {
+                res.n_temp_bump_steps += 1;
+            }
+        }
+
         const llama_token nxt = llama_sampler_sample(smpl, ctx, -1);
         llama_sampler_accept(smpl, nxt);
 
@@ -1930,6 +1982,7 @@ llama_pantheon_gen_result llama_pantheon_generate(
                         cfg.norm_preserve);
                     if (ok_rw) {
                         const int32_t     t_gen_idx   = target->gen_idx;
+                        const int32_t     rw_len      = std::max<int32_t>(1, (int32_t) gen_ids.size() - t_gen_idx);
                         const llama_pos   t_abs_len   = target->abs_seq_len;
                         const llama_token re_tok      = target->reentry_tok;
                         target->rewind_count += 1;
@@ -1952,6 +2005,12 @@ llama_pantheon_gen_result llama_pantheon_generate(
                         cur_pos = t_abs_len + 1;
                         res.total_fwd_steps += 1;
                         res.n_rewinds += 1;
+                        rw_fwd_steps.push_back(res.total_fwd_steps);
+                        if (cfg.rw_temp_mode == LLAMA_PANTHEON_RW_TEMP_BURST) {
+                            burst_remaining = std::clamp(
+                                (int32_t) std::lround(cfg.rw_temp_burst_frac * (float) rw_len),
+                                16, 128);
+                        }
                         cooldown = cfg.cooldown_tokens;
                     }
                 }

@@ -128,25 +128,37 @@ private:
 
 // End-to-end closed-loop generation driver (exact parity with Python `pantheon.engine`).
 // Works both with `pantheon != nullptr` (Pantheon + Delphi) and `pantheon == nullptr` (apples-to-apples baseline).
+enum llama_pantheon_rw_temp_mode {
+    LLAMA_PANTHEON_RW_TEMP_OFF    = 0,
+    LLAMA_PANTHEON_RW_TEMP_WINDOW = 1, // bump temp when >= rw_temp_min_rw rewinds occur within rw_temp_window fwd steps
+    LLAMA_PANTHEON_RW_TEMP_STEP   = 2, // escalate per rewind: 0.1 -> 0.2 -> rw_temp_val (0.4 cap)
+    LLAMA_PANTHEON_RW_TEMP_BURST  = 3, // bump temp for clamp(round(rw_temp_burst_frac * rw_len), 16, 128) tokens after each rewind
+};
+
 struct llama_pantheon_gen_config {
-    llama_pantheon_effort effort              = LLAMA_PANTHEON_EFFORT_MEDIUM;
-    int32_t               max_new             = 4096;
-    bool                  thinking            = true;
-    float                 temp                = 0.0f;
-    float                 top_p               = 0.95f;
-    int32_t               top_k               = 20;
-    float                 presence_penalty    = 0.0f;
-    uint32_t              seed                = 42;
-    int32_t               max_checkpoints     = 32;
-    int32_t               min_rewind_tokens   = 20;
-    int32_t               max_rewinds_per_unit = 2;
-    int32_t               cooldown_tokens     = 24;
-    int32_t               min_crystal_tokens  = 12;
-    int32_t               max_crystal_tokens  = 48;
-    float                 default_gdn_alpha   = 0.85f;
-    bool                  norm_preserve       = true;
-    bool                  require_confirm     = true;
-    bool                  require_substantive = true;
+    llama_pantheon_effort       effort               = LLAMA_PANTHEON_EFFORT_MEDIUM;
+    int32_t                     max_new              = 4096;
+    bool                        thinking             = true;
+    float                       temp                 = 0.0f;
+    float                       top_p                = 0.95f;
+    int32_t                     top_k                = 20;
+    float                       presence_penalty     = 0.0f;
+    uint32_t                    seed                 = 42;
+    llama_pantheon_rw_temp_mode rw_temp_mode         = LLAMA_PANTHEON_RW_TEMP_OFF;
+    float                       rw_temp_val          = 0.4f;
+    int32_t                     rw_temp_window       = 1024;
+    int32_t                     rw_temp_min_rw       = 3;
+    float                       rw_temp_burst_frac   = 0.25f;
+    int32_t                     max_checkpoints      = 32;
+    int32_t                     min_rewind_tokens    = 20;
+    int32_t                     max_rewinds_per_unit = 2;
+    int32_t                     cooldown_tokens      = 24;
+    int32_t                     min_crystal_tokens   = 12;
+    int32_t                     max_crystal_tokens   = 48;
+    float                       default_gdn_alpha    = 0.85f;
+    bool                        norm_preserve        = true;
+    bool                        require_confirm      = true;
+    bool                        require_substantive  = true;
     std::function<void(bool)> on_think_changed;
     std::function<void(int32_t &, bool &)> on_step_telemetry;
 };
@@ -156,8 +168,9 @@ struct llama_pantheon_gen_result {
     std::string              text;
     std::string              finish_reason;
     std::string              top_domain;
-    int32_t                  eff_min_think    = 0;
-    int32_t                  eff_max_rewinds  = 0;
+    int32_t                  eff_min_think     = 0;
+    int32_t                  eff_max_rewinds   = 0;
+    int32_t                  n_temp_bump_steps = 0;
     int32_t                  n_rewinds        = 0;
     int32_t                  total_fwd_steps  = 0;
     int32_t                  peak_kv          = 0;
