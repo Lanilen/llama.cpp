@@ -21,6 +21,9 @@
 #ifdef _OPENMP
 #include <omp.h>
 #endif
+#if defined(__F16C__) && defined(__AVX2__)
+#include <immintrin.h>
+#endif
 
 // ============================================================================
 // Recurrent / GDN host snapshot, features, and norm-preserved gated rewind API
@@ -583,6 +586,44 @@ void linear_vec(const float * __restrict__ x, const float * __restrict__ W, cons
     }
 }
 
+// F16 weight matvec [out_dim, in_dim] with AVX2+F16C+FMA (halves L3 footprint on d_model=4096)
+void linear_vec_f16(const float * __restrict__ x, const ggml_fp16_t * __restrict__ W, const float * __restrict__ b, int32_t in_dim, int32_t out_dim, float * __restrict__ out) {
+    for (int32_t o = 0; o < out_dim; ++o) {
+        const ggml_fp16_t * __restrict__ wrow = W + (size_t) o * (size_t) in_dim;
+        float acc = b ? b[o] : 0.0f;
+        int32_t i = 0;
+#if defined(__F16C__) && defined(__AVX2__)
+        __m256 v0 = _mm256_setzero_ps();
+        __m256 v1 = _mm256_setzero_ps();
+        const int32_t n16 = in_dim & ~15;
+        for (; i < n16; i += 16) {
+            __m256 w0 = _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *) (wrow + i)));
+            __m256 w1 = _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *) (wrow + i + 8)));
+            __m256 x0 = _mm256_loadu_ps(x + i);
+            __m256 x1 = _mm256_loadu_ps(x + i + 8);
+#ifdef __FMA__
+            v0 = _mm256_fmadd_ps(w0, x0, v0);
+            v1 = _mm256_fmadd_ps(w1, x1, v1);
+#else
+            v0 = _mm256_add_ps(v0, _mm256_mul_ps(w0, x0));
+            v1 = _mm256_add_ps(v1, _mm256_mul_ps(w1, x1));
+#endif
+        }
+        v0 = _mm256_add_ps(v0, v1);
+        __m128 lo = _mm256_castps256_ps128(v0);
+        __m128 hi = _mm256_extractf128_ps(v0, 1);
+        __m128 s4 = _mm_add_ps(lo, hi);
+        s4 = _mm_hadd_ps(s4, s4);
+        s4 = _mm_hadd_ps(s4, s4);
+        acc += _mm_cvtss_f32(s4);
+#endif
+        for (; i < in_dim; ++i) {
+            acc += ggml_fp16_to_fp32(wrow[i]) * x[i];
+        }
+        out[o] = acc;
+    }
+}
+
 struct expert_weights {
     int32_t d_model    = 0;
     int32_t gdn_dim    = 0;
@@ -596,6 +637,7 @@ struct expert_weights {
     std::vector<float> norm_dh;
     std::vector<float> proj_h_w, proj_h_b;
     std::vector<float> proj_dh_w, proj_dh_b;
+    std::vector<ggml_fp16_t> proj_h_w16, proj_dh_w16;
     std::vector<float> norm_gdn_w, norm_gdn_b;
     std::vector<float> norm_sc_w, norm_sc_b;
     std::vector<float> fc1_w, fc1_b;
@@ -624,8 +666,13 @@ struct expert_weights {
 
         const int32_t in_dim = 2 * bottleneck + gdn_dim + scalar_dim;
         feat.resize((size_t) in_dim);
-        linear_vec(nh.data(),  proj_h_w.data(),  proj_h_b.data(),  d_model, bottleneck, feat.data());
-        linear_vec(ndh.data(), proj_dh_w.data(), proj_dh_b.data(), d_model, bottleneck, feat.data() + bottleneck);
+        if (!proj_h_w16.empty() && !proj_dh_w16.empty()) {
+            linear_vec_f16(nh.data(),  proj_h_w16.data(),  proj_h_b.data(),  d_model, bottleneck, feat.data());
+            linear_vec_f16(ndh.data(), proj_dh_w16.data(), proj_dh_b.data(), d_model, bottleneck, feat.data() + bottleneck);
+        } else {
+            linear_vec(nh.data(),  proj_h_w.data(),  proj_h_b.data(),  d_model, bottleneck, feat.data());
+            linear_vec(ndh.data(), proj_dh_w.data(), proj_dh_b.data(), d_model, bottleneck, feat.data() + bottleneck);
+        }
 
         int32_t off = 2 * bottleneck;
         if (gdn_dim > 0) {
@@ -791,6 +838,16 @@ bool load_expert(
     ok &= load_tensor_f32(gctx, fp, data_off, pfx + ".proj_h.bias",      e.proj_h_b);
     ok &= load_tensor_f32(gctx, fp, data_off, pfx + ".proj_dh.weight",   e.proj_dh_w);
     ok &= load_tensor_f32(gctx, fp, data_off, pfx + ".proj_dh.bias",     e.proj_dh_b);
+    if (ok && d_model >= 2048) {
+        e.proj_h_w16.resize(e.proj_h_w.size());
+        for (size_t i = 0; i < e.proj_h_w.size(); ++i) {
+            e.proj_h_w16[i] = ggml_fp32_to_fp16(e.proj_h_w[i]);
+        }
+        e.proj_dh_w16.resize(e.proj_dh_w.size());
+        for (size_t i = 0; i < e.proj_dh_w.size(); ++i) {
+            e.proj_dh_w16[i] = ggml_fp32_to_fp16(e.proj_dh_w[i]);
+        }
+    }
     if (gdn_dim > 0) {
         ok &= load_tensor_f32(gctx, fp, data_off, pfx + ".norm_gdn.weight", e.norm_gdn_w);
         ok &= load_tensor_f32(gctx, fp, data_off, pfx + ".norm_gdn.bias",   e.norm_gdn_b);
@@ -1245,7 +1302,7 @@ llama_pantheon_eval_out llama_pantheon::step(
 
     const int n_jobs = (int) jobs.size();
 #ifdef _OPENMP
-    #pragma omp parallel for schedule(static) if(n_jobs >= 2)
+    #pragma omp parallel for schedule(static) num_threads(std::min(n_jobs, 4)) if(n_jobs >= 2)
 #endif
     for (int j = 0; j < n_jobs; ++j) {
         jobs[(size_t) j].w->step(h_t, h_t0, gdn_feat, sc_arr, *jobs[(size_t) j].h, jobs[(size_t) j].pl, jobs[(size_t) j].dl);
@@ -1505,26 +1562,29 @@ void compute_logit_scalars(const float * logits, int32_t n_vocab, llama_pantheon
 }
 
 // Fast batched on-GPU recurrent GDN state feature extractor:
-// Packs all linear layers into contiguous [512, nL * (n_embd_s/512)] tensors via one batched
-// GPU->GPU ggml_backend_tensor_copy_n and executes ~20 batched ops (vs ~400 per-layer ops),
-// eliminating PCIe transfers for GPU-backed boundary snapshots and CPU norm loops.
+// Packs all linear layers into contiguous [8192, 1, nL * n_blocks] tensors via one batched
+// GPU->GPU ggml_backend_tensor_copy_n and computes s_sq, dot0, dotp via 3 fused ggml_mul_mat
+// dot-product kernels (ZERO 48 MiB intermediate VRAM buffers, 9 GPU ops total).
 struct recr_feat_gpu {
     ggml_backend_t                   backend     = nullptr;
     llama_memory_recurrent *         mr          = nullptr;
     std::vector<int32_t>             layer_ids;
     int64_t                          n_embd_s    = 0;
-    int64_t                          n_chunks    = 0;
+    int64_t                          block_k     = 8192;
+    int64_t                          n_blocks    = 0;
     int32_t                          built_cell  = -1;
     bool                             has_prev    = false;
     const llama_recr_snap *          last_t0     = nullptr;
     int32_t                          last_t0_uid = -1;
+    std::vector<double>              t0_sq;
     std::vector<double>              t0_norms;
+    std::vector<double>              prev_sq;
 
     ggml_context_ptr                 state_ctx;
     ggml_backend_buffer_ptr          state_buf;
-    ggml_tensor *                    dev_cur_all  = nullptr; // [512, nL * n_chunks]
-    ggml_tensor *                    dev_t0_all   = nullptr; // [512, nL * n_chunks]
-    ggml_tensor *                    dev_prev_all = nullptr; // [512, nL * n_chunks]
+    ggml_tensor *                    dev_cur_all  = nullptr; // [block_k, 1, nL * n_blocks]
+    ggml_tensor *                    dev_t0_all   = nullptr; // [block_k, 1, nL * n_blocks]
+    ggml_tensor *                    dev_prev_all = nullptr; // [block_k, 1, nL * n_blocks]
     std::vector<ggml_tensor *>       dev_cur_v;              // [nL] 1D views into dev_cur_all
     std::vector<ggml_tensor *>       dev_t0_v;               // [nL] 1D views into dev_t0_all
 
@@ -1534,7 +1594,7 @@ struct recr_feat_gpu {
     ggml_context_ptr                 graph_ctx;
     ggml_backend_buffer_ptr          graph_buf;
     ggml_cgraph *                    gf          = nullptr;
-    ggml_tensor *                    out_scalars = nullptr;  // [4, nL]
+    ggml_tensor *                    out_scalars = nullptr;  // [3, nL]
     ggml_cgraph *                    gf_t0       = nullptr;
     ggml_tensor *                    out_t0_sq   = nullptr;  // [1, nL]
 
@@ -1553,10 +1613,14 @@ struct recr_feat_gpu {
             return false;
         }
         n_embd_s = ctx->get_model().hparams.n_embd_s();
-        if (n_embd_s < 1024 || (n_embd_s % 512) != 0) {
+        if (n_embd_s >= 8192 && (n_embd_s % 8192) == 0) {
+            block_k = 8192;
+        } else if (n_embd_s >= 1024 && (n_embd_s % 512) == 0) {
+            block_k = 512;
+        } else {
             return false;
         }
-        n_chunks = n_embd_s / 512;
+        n_blocks = n_embd_s / block_k;
 
         ggml_tensor * s0 = mr->s_l[(size_t) layer_ids[0]];
         if (!s0 || !s0->buffer || s0->type != GGML_TYPE_F32 || ggml_backend_buffer_is_host(s0->buffer)) {
@@ -1596,9 +1660,9 @@ struct recr_feat_gpu {
         if (!state_ctx) {
             return false;
         }
-        dev_cur_all  = ggml_new_tensor_2d(state_ctx.get(), GGML_TYPE_F32, 512, (int64_t) nL * n_chunks);
-        dev_t0_all   = ggml_new_tensor_2d(state_ctx.get(), GGML_TYPE_F32, 512, (int64_t) nL * n_chunks);
-        dev_prev_all = ggml_new_tensor_2d(state_ctx.get(), GGML_TYPE_F32, 512, (int64_t) nL * n_chunks);
+        dev_cur_all  = ggml_new_tensor_3d(state_ctx.get(), GGML_TYPE_F32, block_k, 1, (int64_t) nL * n_blocks);
+        dev_t0_all   = ggml_new_tensor_3d(state_ctx.get(), GGML_TYPE_F32, block_k, 1, (int64_t) nL * n_blocks);
+        dev_prev_all = ggml_new_tensor_3d(state_ctx.get(), GGML_TYPE_F32, block_k, 1, (int64_t) nL * n_blocks);
         state_buf.reset(ggml_backend_alloc_ctx_tensors(state_ctx.get(), backend));
         if (!state_buf) {
             return false;
@@ -1607,15 +1671,17 @@ struct recr_feat_gpu {
 
         dev_cur_v.resize(nL);
         dev_t0_v.resize(nL);
+        t0_sq.assign(nL, 0.0);
         t0_norms.assign(nL, 1e-6);
+        prev_sq.assign(nL, 0.0);
         const size_t layer_bytes = (size_t) n_embd_s * sizeof(float);
         for (size_t i = 0; i < nL; ++i) {
             dev_cur_v[i] = ggml_view_1d(state_ctx.get(), dev_cur_all, n_embd_s, i * layer_bytes);
             dev_t0_v[i]  = ggml_view_1d(state_ctx.get(), dev_t0_all,  n_embd_s, i * layer_bytes);
         }
 
-        // Build batched reduction graphs once (independent of cell index!)
-        const size_t max_nodes = 128;
+        // Build zero-intermediate batched dot-product graphs once
+        const size_t max_nodes = 64;
         ggml_init_params gp = {
             /*mem_size=*/   max_nodes * ggml_tensor_overhead() + 2 * ggml_graph_overhead_custom(max_nodes, false) + 65536,
             /*mem_buffer=*/ nullptr,
@@ -1626,29 +1692,26 @@ struct recr_feat_gpu {
             return false;
         }
         ggml_context * g = graph_ctx.get();
-        auto sum_per_layer = [&](ggml_tensor * v2d) -> ggml_tensor * {
-            // v2d: [512, nL * n_chunks] -> sum_rows -> [1, nL * n_chunks] -> reshape [n_chunks, nL] -> sum_rows -> [1, nL]
-            ggml_tensor * r1 = ggml_sum_rows(g, v2d);
-            ggml_tensor * r2 = ggml_reshape_2d(g, r1, n_chunks, (int64_t) nL);
+        auto dot_per_layer = [&](ggml_tensor * a, ggml_tensor * b) -> ggml_tensor * {
+            // [block_k, 1, nL*n_blocks] x [block_k, 1, nL*n_blocks] -> [1, 1, nL*n_blocks] -> [n_blocks, nL] -> [1, nL]
+            ggml_tensor * mm = ggml_mul_mat(g, a, b);
+            ggml_tensor * r2 = ggml_reshape_2d(g, mm, n_blocks, (int64_t) nL);
             return ggml_sum_rows(g, r2);
         };
 
-        // Main per-token feature graph (~20 ops total across all layers!)
+        // Main per-token feature graph: 3 fused mul_mat dot products + 3 tiny sum_rows + 2 concats + 1 cpy (9 ops!)
         gf = ggml_new_graph_custom(g, max_nodes, false);
-        ggml_tensor * s_sq  = sum_per_layer(ggml_sqr(g, dev_cur_all));
-        ggml_tensor * d0_sq = sum_per_layer(ggml_sqr(g, ggml_sub(g, dev_cur_all, dev_t0_all)));
-        ggml_tensor * dot0  = sum_per_layer(ggml_mul(g, dev_cur_all, dev_t0_all));
-        ggml_tensor * dp_sq = sum_per_layer(ggml_sqr(g, ggml_sub(g, dev_cur_all, dev_prev_all)));
-        ggml_tensor * p01   = ggml_concat(g, s_sq,  d0_sq, 0);
-        ggml_tensor * p23   = ggml_concat(g, dot0,  dp_sq, 0);
-        out_scalars         = ggml_concat(g, p01,   p23,   0); // [4, nL] -> linear index i*4 + k
+        ggml_tensor * s_sq = dot_per_layer(dev_cur_all, dev_cur_all);
+        ggml_tensor * dot0 = dot_per_layer(dev_cur_all, dev_t0_all);
+        ggml_tensor * dotp = dot_per_layer(dev_cur_all, dev_prev_all);
+        out_scalars        = ggml_concat(g, ggml_concat(g, s_sq, dot0, 0), dotp, 0); // [3, nL] -> linear i*3 + {0,1,2}
         ggml_set_output(out_scalars);
         ggml_build_forward_expand(gf, out_scalars);
         ggml_build_forward_expand(gf, ggml_cpy(g, dev_cur_all, dev_prev_all));
 
-        // Rare boundary t0 norm graph (4 ops total, runs only when boundary changes)
+        // Rare boundary t0 norm graph (2 ops total, runs only when boundary changes)
         gf_t0     = ggml_new_graph_custom(g, 32, false);
-        out_t0_sq = sum_per_layer(ggml_sqr(g, dev_t0_all));
+        out_t0_sq = dot_per_layer(dev_t0_all, dev_t0_all);
         ggml_set_output(out_t0_sq);
         ggml_build_forward_expand(gf_t0, out_t0_sq);
 
@@ -1702,7 +1765,7 @@ struct recr_feat_gpu {
         // 1. Copy all live recurrent matrices -> contiguous dev_cur_all in ONE batched GPU->GPU call
         ggml_backend_tensor_copy_n(live_s_src.data(), dev_cur_v.data(), nL);
 
-        // 2. Update dev_t0_all & t0_norms ONLY when boundary checkpoint changes
+        // 2. Update dev_t0_all & t0_sq ONLY when boundary checkpoint changes
         if (snap_t0 != last_t0 || t0_uid != last_t0_uid) {
             last_t0 = snap_t0;
             last_t0_uid = t0_uid;
@@ -1722,41 +1785,44 @@ struct recr_feat_gpu {
                     }
                 }
                 if (ggml_backend_graph_compute(backend, gf_t0) == GGML_STATUS_SUCCESS) {
-                    std::vector<float> t0sq(nL, 0.0f);
-                    ggml_backend_tensor_get(out_t0_sq, t0sq.data(), 0, nL * sizeof(float));
+                    std::vector<float> tmp(nL, 0.0f);
+                    ggml_backend_tensor_get(out_t0_sq, tmp.data(), 0, nL * sizeof(float));
                     for (size_t i = 0; i < nL; ++i) {
-                        t0_norms[i] = std::max(1e-6, std::sqrt(std::max(0.0, (double) t0sq[i])));
+                        t0_sq[i]    = std::max(0.0, (double) tmp[i]);
+                        t0_norms[i] = std::max(1e-6, std::sqrt(t0_sq[i]));
                     }
                 }
             }
         }
 
-        // 3. Execute batched ~20-op reduction graph + copy dev_cur_all -> dev_prev_all
+        // 3. Execute 9-op zero-intermediate dot-product graph + copy dev_cur_all -> dev_prev_all
         if (ggml_backend_graph_compute(backend, gf) != GGML_STATUS_SUCCESS) {
             return 0;
         }
-        std::vector<float> sc(nL * 4, 0.0f);
+        std::vector<float> sc(nL * 3, 0.0f);
         ggml_backend_tensor_get(out_scalars, sc.data(), 0, sc.size() * sizeof(float));
 
         const bool have_t0 = (snap_t0 != nullptr && snap_t0->layers.size() == nL);
         int32_t written = 0;
         for (size_t i = 0; i < nL && written + 4 <= max_feat; ++i) {
-            const double s_sq  = std::max(0.0, (double) sc[i * 4 + 0]);
-            const double d0_sq = std::max(0.0, (double) sc[i * 4 + 1]);
-            const double dot0  = (double) sc[i * 4 + 2];
-            const double dp_sq = std::max(0.0, (double) sc[i * 4 + 3]);
+            const double s_sq  = std::max(0.0, (double) sc[i * 3 + 0]);
+            const double dot0  = (double) sc[i * 3 + 1];
+            const double dotp  = (double) sc[i * 3 + 2];
 
-            const double s_norm = std::max(1e-6, std::sqrt(s_sq));
+            const double s_norm  = std::max(1e-6, std::sqrt(s_sq));
             const float log_norm = (float) std::log1p(s_norm);
             float drift = 0.0f;
             float rot   = 0.0f;
             if (have_t0) {
+                const double d0_sq   = std::max(0.0, s_sq + t0_sq[i] - 2.0 * dot0);
                 const double s0_norm = t0_norms[i];
                 drift = (float) (std::sqrt(d0_sq) / s0_norm);
                 const double cos_v = std::clamp(dot0 / (s_norm * s0_norm), -1.0, 1.0);
                 rot = (float) (1.0 - cos_v);
             }
-            const float shock = has_prev ? (float) (std::sqrt(dp_sq) / s_norm) : 0.0f;
+            const double dp_sq = has_prev ? std::max(0.0, s_sq + prev_sq[i] - 2.0 * dotp) : 0.0;
+            const float shock  = has_prev ? (float) (std::sqrt(dp_sq) / s_norm) : 0.0f;
+            prev_sq[i] = s_sq;
 
             out_feat[written++] = log_norm;
             out_feat[written++] = drift;
@@ -2073,8 +2139,22 @@ llama_pantheon_gen_result llama_pantheon_generate(
         }
 
         const int64_t ts0 = pnow();
-        const llama_token nxt = llama_sampler_sample(smpl, ctx, -1);
-        llama_sampler_accept(smpl, nxt);
+        llama_token nxt = LLAMA_TOKEN_NULL;
+        if (active_temp <= 0.0f && cfg.presence_penalty <= 0.0f) {
+            const float * lg = llama_get_logits_ith(ctx, -1);
+            int32_t best_i = 0;
+            float   best_v = lg[0];
+            for (int32_t i = 1; i < n_vocab; ++i) {
+                if (lg[i] > best_v) {
+                    best_v = lg[i];
+                    best_i = i;
+                }
+            }
+            nxt = (llama_token) best_i;
+        } else {
+            nxt = llama_sampler_sample(smpl, ctx, -1);
+            llama_sampler_accept(smpl, nxt);
+        }
         if (pan_prof) pt_samp += pnow() - ts0;
 
         if (llama_vocab_is_eog(vocab, nxt)) {

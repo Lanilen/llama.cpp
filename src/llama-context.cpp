@@ -2709,7 +2709,7 @@ llm_graph_result * llama_context::process_ubatch_loop(
             return;
         }
         const int64_t tr0 = prof_now();
-        synchronize();
+        // Preceding PRELUDE_AND_P0 / CORE_PASS already synchronized sched_cur
         ggml_backend_tensor_copy_n(
             loop_recr_snap.snap_src.data(),
             loop_recr_snap.live_dst.data(),
