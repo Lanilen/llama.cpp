@@ -707,6 +707,27 @@ llama_context::~llama_context() {
     for (auto & s : loop_phase_slots) {
         ggml_backend_sched_synchronize(s.sched.get());
     }
+    if (loop_prof.enabled && loop_prof.n_tok > 0) {
+        const double nt = (double) loop_prof.n_tok;
+        const double nc = (double) std::max<int64_t>(1, loop_prof.n_core_p);
+        LLAMA_LOG_INFO(
+            "LLAMA_LOOP_PROFILE (n_tok=%" PRId64 ", n_core_p=%" PRId64 ", avg_extra=%.2f): "
+            "snap=%.3fms p0=%.3fms p0_rd=%.3fms skip=%.3fms restore=%.3fms (%.3f/p) "
+            "core_p=%.3fms (%.3f/p) core_rd=%.3fms halt=%.3fms coda=%.3fms | sum=%.3fms/tok\n",
+            loop_prof.n_tok, loop_prof.n_core_p, (double) loop_prof.n_core_p / nt,
+            loop_prof.snap_us / (1000.0 * nt),
+            loop_prof.p0_us / (1000.0 * nt),
+            loop_prof.p0_read_us / (1000.0 * nt),
+            loop_prof.skip_us / (1000.0 * nt),
+            loop_prof.restore_us / (1000.0 * nt), loop_prof.restore_us / (1000.0 * nc),
+            loop_prof.core_p_us / (1000.0 * nt),  loop_prof.core_p_us / (1000.0 * nc),
+            loop_prof.core_read_us / (1000.0 * nt),
+            loop_prof.halt_us / (1000.0 * nt),
+            loop_prof.coda_us / (1000.0 * nt),
+            (loop_prof.snap_us + loop_prof.p0_us + loop_prof.p0_read_us + loop_prof.skip_us +
+             loop_prof.restore_us + loop_prof.core_p_us + loop_prof.core_read_us +
+             loop_prof.halt_us + loop_prof.coda_us) / (1000.0 * nt));
+    }
     loop_phase_slots.clear();
     loop_recr_snap.clear();
 
@@ -2443,10 +2464,35 @@ bool llama_context::loop_load(const std::string & path) {
     for (auto & s : loop_phase_slots) {
         ggml_backend_sched_synchronize(s.sched.get());
     }
+    if (loop_prof.enabled && loop_prof.n_tok > 0) {
+        const double nt = (double) loop_prof.n_tok;
+        const double nc = (double) std::max<int64_t>(1, loop_prof.n_core_p);
+        LLAMA_LOG_INFO(
+            "LLAMA_LOOP_PROFILE (n_tok=%" PRId64 ", n_core_p=%" PRId64 ", avg_extra=%.2f): "
+            "snap=%.3fms p0=%.3fms p0_rd=%.3fms skip=%.3fms restore=%.3fms (%.3f/p) "
+            "core_p=%.3fms (%.3f/p) core_rd=%.3fms halt=%.3fms coda=%.3fms | sum=%.3fms/tok\n",
+            loop_prof.n_tok, loop_prof.n_core_p, (double) loop_prof.n_core_p / nt,
+            loop_prof.snap_us / (1000.0 * nt),
+            loop_prof.p0_us / (1000.0 * nt),
+            loop_prof.p0_read_us / (1000.0 * nt),
+            loop_prof.skip_us / (1000.0 * nt),
+            loop_prof.restore_us / (1000.0 * nt), loop_prof.restore_us / (1000.0 * nc),
+            loop_prof.core_p_us / (1000.0 * nt),  loop_prof.core_p_us / (1000.0 * nc),
+            loop_prof.core_read_us / (1000.0 * nt),
+            loop_prof.halt_us / (1000.0 * nt),
+            loop_prof.coda_us / (1000.0 * nt),
+            (loop_prof.snap_us + loop_prof.p0_us + loop_prof.p0_read_us + loop_prof.skip_us +
+             loop_prof.restore_us + loop_prof.core_p_us + loop_prof.core_read_us +
+             loop_prof.halt_us + loop_prof.coda_us) / (1000.0 * nt));
+    }
     loop_phase_slots.clear();
     loop_recr_snap.clear();
     loop_adapter = std::move(loaded);
     loop_state_cur = {};
+    loop_prof = {};
+    if (const char * e = getenv("LLAMA_LOOP_PROFILE")) {
+        loop_prof.enabled = atoi(e) != 0;
+    }
     graph_invalidate();
     return true;
 }
@@ -2583,6 +2629,12 @@ llm_graph_result * llama_context::process_ubatch_loop(
     const size_t  n_floats   = n_tok * (size_t) d;
     const size_t  n_bytes    = n_floats * sizeof(float);
 
+    const bool prof = loop_prof.enabled && (n_tok == 1);
+    if (prof) {
+        loop_prof.n_tok++;
+    }
+    auto prof_now = [&]() -> int64_t { return prof ? ggml_time_us() : 0; };
+
     // 1. Snapshot pre-ubatch core recurrent (GDN) states on-GPU for shared_gdn single-committed-state execution.
     //    Uses persistent device snapshot buffers + batched ggml_backend_tensor_copy_n (GPU->GPU vkCmdCopyBuffer),
     //    eliminating per-token 12 MiB host mmap/munmap + PCIe round-trips on 9B models.
@@ -2641,11 +2693,13 @@ llm_graph_result * llama_context::process_ubatch_loop(
                 }
             }
             if (!loop_recr_snap.live_src.empty()) {
+                const int64_t ts0 = prof_now();
                 synchronize();
                 ggml_backend_tensor_copy_n(
                     loop_recr_snap.live_src.data(),
                     loop_recr_snap.snap_dst.data(),
                     loop_recr_snap.live_src.size());
+                if (prof) loop_prof.snap_us += prof_now() - ts0;
             }
         }
     }
@@ -2654,21 +2708,26 @@ llm_graph_result * llama_context::process_ubatch_loop(
         if (loop_recr_snap.snap_src.empty()) {
             return;
         }
+        const int64_t tr0 = prof_now();
         synchronize();
         ggml_backend_tensor_copy_n(
             loop_recr_snap.snap_src.data(),
             loop_recr_snap.live_dst.data(),
             loop_recr_snap.snap_src.size());
+        if (prof) loop_prof.restore_us += prof_now() - tr0;
     };
 
     // 2. Phase 1: Prelude [0, core_start) + Pass-0 Core [core_start, core_end)
+    const int64_t tp0 = prof_now();
     loop_state_cur = { LLAMA_LOOP_PHASE_PRELUDE_AND_P0, -1, 0, false, nullptr, nullptr };
     llm_graph_result * res_p0 = process_ubatch_loop_phase(ubatch, gtype, mctx, /*apply_mctx=*/true, nullptr, nullptr, ret);
     if (!res_p0) {
         loop_state_cur = {};
         return nullptr;
     }
+    if (prof) loop_prof.p0_us += prof_now() - tp0;
 
+    const int64_t trd0 = prof_now();
     // Extract any tapped prelude/core layer inputs (e.g. Pantheon anchor_layer) before graph buffers are reused
     extract_layer_inputs(res_p0, token_offset, n_tok);
 
@@ -2684,6 +2743,7 @@ llm_graph_result * llama_context::process_ubatch_loop(
     GGML_ASSERT(t_anchor_out != nullptr && t_m0_out != nullptr);
     ggml_backend_tensor_get(t_anchor_out, anchor.data(), 0, n_bytes);
     ggml_backend_tensor_get(t_m0_out,     m0.data(),     0, n_bytes);
+    if (prof) loop_prof.p0_read_us += prof_now() - trd0;
 
     bool coda_on = false;
     loop_last_halt_prob_val = 0.0f;
@@ -2700,7 +2760,9 @@ llm_graph_result * llama_context::process_ubatch_loop(
         if (n_tok == 1 && loop_adapter->has_skip_gate()) {
             const float thr = loop_in_think ? loop_cfg.skip_thr_think : loop_cfg.skip_thr_answer;
             if (thr > 0.0f) {
+                const int64_t tsk = prof_now();
                 const float sp = loop_adapter->eval_skip_gate(m0.data(), anchor.data());
+                if (prof) loop_prof.skip_us += prof_now() - tsk;
                 if (sp >= thr) {
                     skipped = true;
                 }
@@ -2730,25 +2792,34 @@ llm_graph_result * llama_context::process_ubatch_loop(
                 const int32_t ri = loop_adapter->use_rem() ? std::min(std::max(T - 1 - p, 0), slots - 1) : 0;
                 loop_state_cur = { LLAMA_LOOP_PHASE_CORE_PASS, pi, ri, false, nullptr, nullptr };
 
+                const int64_t tcp = prof_now();
                 llm_graph_result * res_p = process_ubatch_loop_phase(
                         ubatch, gtype, mctx, /*apply_mctx=*/false, anchor.data(), m_prev.data(), ret);
                 if (!res_p) {
                     loop_state_cur = {};
                     return nullptr;
                 }
+                if (prof) {
+                    loop_prof.core_p_us += prof_now() - tcp;
+                    loop_prof.n_core_p++;
+                }
 
+                const int64_t tcrd = prof_now();
                 ggml_tensor * t_mp_out = res_p->get_embd();
                 GGML_ASSERT(t_mp_out != nullptr);
                 ggml_backend_tensor_get(t_mp_out, m_p.data(), 0, n_bytes);
+                if (prof) loop_prof.core_read_us += prof_now() - tcrd;
 
                 m_before.swap(m_prev);
                 m_prev.swap(m_p);
 
                 if (n_tok == 1) {
+                    const int64_t th0 = prof_now();
                     if (p < T - 1 && loop_adapter->has_halt_head() && loop_cfg.halt_thr > 0.0f) {
                         const auto h_out = loop_adapter->eval_halt_head(m_prev.data(), m_before.data(), pi);
                         loop_last_halt_prob_val = h_out.prob;
                         loop_last_step_norm_val = h_out.step_norm;
+                        if (prof) loop_prof.halt_us += prof_now() - th0;
                         if (h_out.prob >= loop_cfg.halt_thr) {
                             exit_p = p;
                             break;
@@ -2760,6 +2831,7 @@ llm_graph_result * llama_context::process_ubatch_loop(
                         if (loop_adapter->has_halt_head() && loop_last_halt_prob_val == 0.0f) {
                             loop_last_halt_prob_val = h_out.prob;
                         }
+                        if (prof) loop_prof.halt_us += prof_now() - th0;
                     }
                 }
             }
@@ -2777,9 +2849,11 @@ llm_graph_result * llama_context::process_ubatch_loop(
     }
 
     // 5. Phase 3: Coda [core_end, n_layer) + final RMSNorm + LM head
+    const int64_t tcd = prof_now();
     loop_state_cur = { LLAMA_LOOP_PHASE_CODA, -1, 0, coda_on, nullptr, nullptr };
     llm_graph_result * res_coda = process_ubatch_loop_phase(
             ubatch, gtype, mctx, /*apply_mctx=*/false, nullptr, m_final.data(), ret);
+    if (prof) loop_prof.coda_us += prof_now() - tcd;
     loop_state_cur = {};
     return res_coda;
 }

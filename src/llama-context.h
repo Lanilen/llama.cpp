@@ -678,6 +678,22 @@ private:
     float                       loop_last_step_norm_val = 0.0f;
     std::unique_ptr<llama_loop> loop_adapter;
 
+    struct loop_prof_stats {
+        bool    enabled      = false;
+        int64_t n_tok        = 0;
+        int64_t n_core_p     = 0;
+        int64_t snap_us      = 0;
+        int64_t p0_us        = 0;
+        int64_t p0_read_us   = 0;
+        int64_t skip_us      = 0;
+        int64_t restore_us   = 0;
+        int64_t core_p_us    = 0;
+        int64_t core_read_us = 0;
+        int64_t halt_us      = 0;
+        int64_t coda_us      = 0;
+    };
+    loop_prof_stats loop_prof;
+
     // Persistent on-GPU snapshot buffers for shared_gdn single-committed-state core passes
     // (eliminates per-token 12 MiB host mmap + PCIe bounce on 9B models)
     struct loop_recr_snap_state {

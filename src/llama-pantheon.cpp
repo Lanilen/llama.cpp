@@ -1763,6 +1763,10 @@ llama_pantheon_gen_result llama_pantheon_generate(
 
     res.finish_reason = "length";
 
+    const bool pan_prof = (std::getenv("LLAMA_LOOP_PROFILE") != nullptr && std::atoi(std::getenv("LLAMA_LOOP_PROFILE")) != 0);
+    int64_t pt_decode = 0, pt_logit = 0, pt_gdn = 0, pt_step = 0, pt_snap = 0, pt_samp = 0;
+    auto pnow = [&]() -> int64_t { return pan_prof ? ggml_time_us() : 0; };
+
     // 3. Autoregressive closed-loop generation
     while (res.total_fwd_steps < cfg.max_new && (int32_t) gen_ids.size() < cfg.max_new) {
         // Dynamic rewind-triggered temperature schedule (defaults to cfg.temp when OFF)
@@ -1803,8 +1807,10 @@ llama_pantheon_gen_result llama_pantheon_generate(
             }
         }
 
+        const int64_t ts0 = pnow();
         const llama_token nxt = llama_sampler_sample(smpl, ctx, -1);
         llama_sampler_accept(smpl, nxt);
+        if (pan_prof) pt_samp += pnow() - ts0;
 
         if (llama_vocab_is_eog(vocab, nxt)) {
             res.finish_reason = "stop";
@@ -1832,13 +1838,17 @@ llama_pantheon_gen_result llama_pantheon_generate(
         const char * b_reason = use_pantheon ? llama_pantheon::classify_boundary(prev_tail, piece) : nullptr;
         recr_snap_guard snap_before_nxt;
         if (use_pantheon && b_reason != nullptr && !crystal_active && stack_can_push((int32_t) gen_ids.size())) {
+            const int64_t tsn = pnow();
             snap_before_nxt.reset(llama_recr_snap_capture(ctx, 0));
+            if (pan_prof) pt_snap += pnow() - tsn;
         }
 
+        const int64_t td0 = pnow();
         if (decode_one(ctx, nxt, cur_pos) != 0) {
             res.finish_reason = "decode_error";
             break;
         }
+        if (pan_prof) pt_decode += pnow() - td0;
         cur_pos += 1;
         res.total_fwd_steps += 1;
         if ((int32_t) cur_pos > res.peak_kv) {
@@ -1873,8 +1883,10 @@ llama_pantheon_gen_result llama_pantheon_generate(
             continue;
         }
 
+        const int64_t tl0 = pnow();
         const float * h_t = llama_get_embeddings_layer_inp(ctx, (uint32_t) (pantheon->monitor_layer() + 1));
         compute_logit_scalars(llama_get_logits_ith(ctx, -1), n_vocab, cur_sc);
+        if (pan_prof) pt_logit += pnow() - tl0;
 
         if (snap_before_nxt.ptr != nullptr && !crystal_active) {
             boundary_cp cp;
@@ -1896,6 +1908,7 @@ llama_pantheon_gen_result llama_pantheon_generate(
 
         const float * gdn_ptr = nullptr;
         if (!gdn_feat.empty()) {
+            const int64_t tg0 = pnow();
             if (use_gpu_feat) {
                 gpu_feat.compute(ctx, 0, latest_cp.snap.ptr, gdn_feat.data(), (int32_t) gdn_feat.size());
             } else {
@@ -1905,6 +1918,7 @@ llama_pantheon_gen_result llama_pantheon_generate(
                     prev_recr_state.ptr = ps;
                 }
             }
+            if (pan_prof) pt_gdn += pnow() - tg0;
             gdn_ptr = gdn_feat.data();
         }
 
@@ -1912,7 +1926,9 @@ llama_pantheon_gen_result llama_pantheon_generate(
             cooldown -= 1;
         }
 
+        const int64_t tp0 = pnow();
         const auto ev = pantheon->step(sess, h_t, latest_cp.hidden_anchor.data(), gdn_ptr, cur_sc, in_think);
+        if (pan_prof) pt_step += pnow() - tp0;
 
         // 3a. Delphi continuous thinking-effort early closure
         if (pantheon->has_delphi() && in_think && !crystal_active &&
@@ -2059,5 +2075,18 @@ llama_pantheon_gen_result llama_pantheon_generate(
     }
     const auto t_end = std::chrono::steady_clock::now();
     res.elapsed_ms = std::chrono::duration<double, std::milli>(t_end - t_start).count();
+    if (pan_prof && res.total_fwd_steps > 0) {
+        const double nf = (double) res.total_fwd_steps;
+        std::fprintf(stderr,
+            "LLAMA_PANTHEON_PROFILE (fwd=%d, total=%.2fms/tok): "
+            "decode=%.3fms gdn_feat=%.3fms pan_step=%.3fms logit_sc=%.3fms cp_snap=%.3fms sample=%.3fms\n",
+            res.total_fwd_steps, res.elapsed_ms / nf,
+            pt_decode / (1000.0 * nf),
+            pt_gdn    / (1000.0 * nf),
+            pt_step   / (1000.0 * nf),
+            pt_logit  / (1000.0 * nf),
+            pt_snap   / (1000.0 * nf),
+            pt_samp   / (1000.0 * nf));
+    }
     return res;
 }
