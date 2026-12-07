@@ -710,7 +710,7 @@ llama_context::~llama_context() {
     if (loop_prof.enabled && loop_prof.n_tok > 0) {
         const double nt = (double) loop_prof.n_tok;
         const double nc = (double) std::max<int64_t>(1, loop_prof.n_core_p);
-        LLAMA_LOG_INFO(
+        std::fprintf(stderr,
             "LLAMA_LOOP_PROFILE (n_tok=%" PRId64 ", n_core_p=%" PRId64 ", avg_extra=%.2f): "
             "snap=%.3fms p0=%.3fms p0_rd=%.3fms skip=%.3fms restore=%.3fms (%.3f/p) "
             "core_p=%.3fms (%.3f/p) core_rd=%.3fms halt=%.3fms coda=%.3fms | sum=%.3fms/tok\n",
@@ -2467,7 +2467,7 @@ bool llama_context::loop_load(const std::string & path) {
     if (loop_prof.enabled && loop_prof.n_tok > 0) {
         const double nt = (double) loop_prof.n_tok;
         const double nc = (double) std::max<int64_t>(1, loop_prof.n_core_p);
-        LLAMA_LOG_INFO(
+        std::fprintf(stderr,
             "LLAMA_LOOP_PROFILE (n_tok=%" PRId64 ", n_core_p=%" PRId64 ", avg_extra=%.2f): "
             "snap=%.3fms p0=%.3fms p0_rd=%.3fms skip=%.3fms restore=%.3fms (%.3f/p) "
             "core_p=%.3fms (%.3f/p) core_rd=%.3fms halt=%.3fms coda=%.3fms | sum=%.3fms/tok\n",

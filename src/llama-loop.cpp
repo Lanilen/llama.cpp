@@ -620,17 +620,22 @@ bool llama_loop::attach_model(const llama_model * model, ggml_backend_t backend)
 
     struct upload_job {
         ggml_tensor * dst;
-        std::vector<float> data;
+        std::vector<float> data_f32;
+        std::vector<ggml_fp16_t> data_f16;
     };
     std::vector<upload_job> jobs;
     auto make_1d = [&](const std::vector<float> & v) -> ggml_tensor * {
         ggml_tensor * t = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, (int64_t) v.size());
-        jobs.push_back({ t, v });
+        jobs.push_back({ t, v, {} });
         return t;
     };
     auto make_2d = [&](int64_t ne0, int64_t ne1, const std::vector<float> & v) -> ggml_tensor * {
-        ggml_tensor * t = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, ne0, ne1);
-        jobs.push_back({ t, v });
+        ggml_tensor * t = ggml_new_tensor_2d(ctx, GGML_TYPE_F16, ne0, ne1);
+        std::vector<ggml_fp16_t> v16(v.size());
+        for (size_t i = 0; i < v.size(); ++i) {
+            v16[i] = ggml_fp32_to_fp16(v[i]);
+        }
+        jobs.push_back({ t, {}, std::move(v16) });
         return t;
     };
 
@@ -801,7 +806,11 @@ bool llama_loop::attach_model(const llama_model * model, ggml_backend_t backend)
         return false;
     }
     for (const auto & j : jobs) {
-        ggml_backend_tensor_set(j.dst, j.data.data(), 0, j.data.size() * sizeof(float));
+        if (!j.data_f16.empty()) {
+            ggml_backend_tensor_set(j.dst, j.data_f16.data(), 0, j.data_f16.size() * sizeof(ggml_fp16_t));
+        } else {
+            ggml_backend_tensor_set(j.dst, j.data_f32.data(), 0, j.data_f32.size() * sizeof(float));
+        }
     }
     return true;
 }
