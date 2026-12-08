@@ -157,6 +157,9 @@ struct llama_pantheon_gen_config {
     int32_t                     delphi_veto_max_tok      = 4096;
     float                       delphi_veto_temp_bump    = 0.0f;
     std::string                 delphi_veto_text         = "\nDelphi demands I double-check my thinking.\n";
+    bool                        code_struct_boundaries   = false; // Code-Aware Structural BoundaryStack v2 (zero mid-code checkpoints, atomic code blocks)
+    int32_t                     code_max_rewinds         = -1;    // >=0 overrides eff_max_rewinds==0 (artemis/hephaestus)
+    float                       code_rewind_alpha        = -1.0f; // >=0 overrides GDN rewind alpha across code blocks (e.g. 1.0 = pure snap restore)
     int32_t                     max_checkpoints          = 32;
     int32_t                     min_rewind_tokens    = 20;
     int32_t                     max_rewinds_per_unit = 2;
@@ -186,10 +189,12 @@ struct llama_pantheon_gen_result {
     int32_t                  n_t1_skips       = 0;
     bool                     closed_by_delphi  = false;
     bool                     closed_think      = false;
-    float                    close_delphi_prob = -1.0f;
-    int32_t                  n_delphi_vetoes   = 0;
+    float                    close_delphi_prob     = -1.0f;
+    int32_t                  n_delphi_vetoes       = 0;
     std::vector<float>       delphi_veto_probs;
-    double                   elapsed_ms        = 0.0;
+    int32_t                  n_mid_code_suppressed = 0;
+    std::vector<std::string> rewind_kinds;
+    double                   elapsed_ms            = 0.0;
 };
 
 llama_pantheon_gen_result llama_pantheon_generate(

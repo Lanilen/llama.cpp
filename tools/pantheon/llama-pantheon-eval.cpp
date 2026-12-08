@@ -59,8 +59,11 @@ int main(int argc, char ** argv) {
     float       delphi_veto_thr      = -1.0f;
     int32_t     delphi_veto_max      = 2;
     int32_t     delphi_veto_max_tok  = 4096;
-    float       delphi_veto_temp     = 0.0f;
-    std::string delphi_veto_text     = "\nDelphi demands I double-check my thinking.\n";
+    float       delphi_veto_temp       = 0.0f;
+    std::string delphi_veto_text       = "\nDelphi demands I double-check my thinking.\n";
+    bool        code_struct_boundaries = false;
+    int32_t     code_max_rewinds       = -1;
+    float       code_rewind_alpha      = -1.0f;
 
     std::vector<char *> fwd_argv;
     fwd_argv.push_back(argv[0]);
@@ -95,6 +98,12 @@ int main(int argc, char ** argv) {
             delphi_veto_temp = (float) std::atof(argv[++i]);
         } else if (std::strcmp(argv[i], "--delphi-veto-text") == 0 && i + 1 < argc) {
             delphi_veto_text = argv[++i];
+        } else if (std::strcmp(argv[i], "--code-struct-boundaries") == 0) {
+            code_struct_boundaries = true;
+        } else if (std::strcmp(argv[i], "--code-max-rewinds") == 0 && i + 1 < argc) {
+            code_max_rewinds = std::atoi(argv[++i]);
+        } else if (std::strcmp(argv[i], "--code-rewind-alpha") == 0 && i + 1 < argc) {
+            code_rewind_alpha = (float) std::atof(argv[++i]);
         } else {
             fwd_argv.push_back(argv[i]);
         }
@@ -199,6 +208,9 @@ int main(int argc, char ** argv) {
         gcfg.delphi_veto_max_tok      = delphi_veto_max_tok;
         gcfg.delphi_veto_temp_bump    = delphi_veto_temp;
         gcfg.delphi_veto_text         = delphi_veto_text;
+        gcfg.code_struct_boundaries   = code_struct_boundaries;
+        gcfg.code_max_rewinds         = code_max_rewinds;
+        gcfg.code_rewind_alpha        = code_rewind_alpha;
 
         const auto gres = llama_pantheon_generate(ctx, model, pantheon.get(), prompt_toks, gcfg);
         const double tok_s = gres.elapsed_ms > 0.0 ? (1000.0 * (double) gres.total_fwd_steps / gres.elapsed_ms) : 0.0;
@@ -222,6 +234,10 @@ int main(int argc, char ** argv) {
         rec["n_delphi_vetoes"]   = gres.n_delphi_vetoes;
         if (!gres.delphi_veto_probs.empty()) {
             rec["delphi_veto_probs"] = gres.delphi_veto_probs;
+        }
+        rec["mid_code_suppressed"] = gres.n_mid_code_suppressed;
+        if (!gres.rewind_kinds.empty()) {
+            rec["rewind_kinds"] = gres.rewind_kinds;
         }
         rec["top_domain"]        = gres.top_domain;
         rec["eff_min_think"]    = gres.eff_min_think;
