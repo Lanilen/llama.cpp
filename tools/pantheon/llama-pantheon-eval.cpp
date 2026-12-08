@@ -65,6 +65,7 @@ int main(int argc, char ** argv) {
     std::string delphi_veto_text       = "\nDelphi demands I double-check my thinking.\n";
     bool        code_struct_boundaries = false;
     bool        code_splice            = false;
+    bool        code_splice_only       = false;
     bool        code_strict_guard      = false;
     int32_t     code_max_rewinds       = -1;
     float       code_rewind_alpha      = -1.0f;
@@ -110,6 +111,8 @@ int main(int argc, char ** argv) {
             code_struct_boundaries = true;
         } else if (std::strcmp(argv[i], "--code-splice") == 0) {
             code_splice = true;
+        } else if (std::strcmp(argv[i], "--code-splice-only") == 0) {
+            code_splice_only = true;
         } else if (std::strcmp(argv[i], "--code-strict-guard") == 0) {
             code_strict_guard = true;
         } else if (std::strcmp(argv[i], "--code-max-rewinds") == 0 && i + 1 < argc) {
@@ -224,6 +227,7 @@ int main(int argc, char ** argv) {
         gcfg.delphi_veto_text         = delphi_veto_text;
         gcfg.code_struct_boundaries   = code_struct_boundaries;
         gcfg.code_splice              = code_splice;
+        gcfg.code_splice_only         = code_splice_only;
         gcfg.code_strict_guard        = code_strict_guard;
         gcfg.code_max_rewinds         = code_max_rewinds;
         gcfg.code_rewind_alpha        = code_rewind_alpha;

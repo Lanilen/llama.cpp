@@ -2313,7 +2313,8 @@ llama_pantheon_gen_result llama_pantheon_generate(
         pantheon->reset_session(sess, anchor_ptr);
         eff_min_think   = pantheon->eff_min_think_tokens(sess);
         eff_max_rewinds = pantheon->eff_max_rewinds(sess);
-        if (eff_max_rewinds == 0 && cfg.code_max_rewinds >= 0) {
+        const bool is_code_domain_gguf = (eff_max_rewinds == 0);
+        if (is_code_domain_gguf && cfg.code_max_rewinds >= 0) {
             eff_max_rewinds = cfg.code_max_rewinds;
         }
         min_unit_tokens = pantheon->min_unit_tokens();
@@ -2339,7 +2340,9 @@ llama_pantheon_gen_result llama_pantheon_generate(
         stack.push_back(std::move(cp0));
     }
 
-    const bool use_code_struct = cfg.code_struct_boundaries || cfg.code_splice;
+    const bool is_code_domain  = use_pantheon && (pantheon->eff_max_rewinds(sess) == 0);
+    const bool use_code_splice = cfg.code_splice || (cfg.code_splice_only && is_code_domain);
+    const bool use_code_struct = cfg.code_struct_boundaries || use_code_splice;
     code_block_tracker code_trk;
     std::vector<completed_code_block> code_blocks;
     int32_t cur_code_entry_cp_gen_idx = -1;
@@ -2629,7 +2632,7 @@ llama_pantheon_gen_result llama_pantheon_generate(
                 stack.size() > 1 && ((int32_t) gen_ids.size() - stack.back().gen_idx) <= 24) {
                 stack.back().kind = CP_CODE_ENTRY;
             }
-            if (cfg.code_splice) {
+            if (use_code_splice) {
                 if (!was_in_code && (code_trk.in_code() || code_trk.entered_code_on_piece) && cur_code_start_idx < 0) {
                     cur_code_entry_cp_gen_idx = stack.empty() ? 0 : stack.back().gen_idx;
                     cur_code_start_idx        = cur_code_entry_cp_gen_idx;
@@ -2766,7 +2769,7 @@ llama_pantheon_gen_result llama_pantheon_generate(
         }
 
         // 3a-0. Deferred Code-Block Splice: finalize completed code block and replace v1 with v2 if revised
-        if (cfg.code_splice && code_block_just_finished && cur_code_start_idx >= 0 &&
+        if (use_code_splice && code_block_just_finished && cur_code_start_idx >= 0 &&
             cur_code_start_idx < (int32_t) gen_ids.size()) {
             completed_code_block blk;
             blk.entry_cp_gen_idx = cur_code_entry_cp_gen_idx;
@@ -2970,8 +2973,13 @@ llama_pantheon_gen_result llama_pantheon_generate(
                     continue;
                 }
                 // Deferred Code-Block Splice: once Draft v1 exists, arm revision instead of immediately wiping v1
-                if (cfg.code_splice && !code_blocks.empty()) {
+                if (use_code_splice && !code_blocks.empty()) {
                     revision_armed = true;
+                    cooldown = cfg.cooldown_tokens;
+                    continue;
+                }
+                // Splice-only mode: zero pre-code rewinds on code domains (artemis/hephaestus) until a code block exists
+                if (cfg.code_splice_only && is_code_domain && code_blocks.empty()) {
                     cooldown = cfg.cooldown_tokens;
                     continue;
                 }
