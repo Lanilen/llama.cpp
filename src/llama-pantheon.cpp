@@ -1486,14 +1486,227 @@ struct recr_snap_guard {
     }
 };
 
+enum cp_kind : int32_t {
+    CP_PROMPT     = 0,
+    CP_PROSE_PARA = 1,
+    CP_PROSE_UNIT = 2,
+    CP_CODE_ENTRY = 3,
+    CP_CODE_EXIT  = 4,
+};
+
+static const char * cp_kind_name(cp_kind k) {
+    switch (k) {
+        case CP_PROMPT:     return "prompt";
+        case CP_PROSE_PARA: return "prose_para";
+        case CP_PROSE_UNIT: return "prose_unit";
+        case CP_CODE_ENTRY: return "code_entry";
+        case CP_CODE_EXIT:  return "code_exit";
+    }
+    return "unknown";
+}
+
 struct boundary_cp {
     int32_t            unit_id      = 0;
     int32_t            gen_idx      = 0;
     llama_pos          abs_seq_len  = 0;
     llama_token        reentry_tok  = LLAMA_TOKEN_NULL;
     int32_t            rewind_count = 0;
+    cp_kind            kind         = CP_PROSE_UNIT;
     recr_snap_guard    snap;
     std::vector<float> hidden_anchor;
+};
+
+struct code_block_tracker {
+    bool        in_fence                = false;
+    bool        in_inline               = false;
+    int32_t     brace_depth             = 0;
+    std::string cur_line;
+    bool        entered_code_on_piece   = false;
+    bool        exited_code_on_piece    = false;
+    bool        top_level_decl_on_piece = false;
+
+    bool in_code() const { return in_fence || in_inline; }
+
+    void reset() {
+        in_fence                = false;
+        in_inline               = false;
+        brace_depth             = 0;
+        cur_line.clear();
+        entered_code_on_piece   = false;
+        exited_code_on_piece    = false;
+        top_level_decl_on_piece = false;
+    }
+
+    static bool starts_with(const std::string & s, const char * pfx) {
+        const size_t n = std::strlen(pfx);
+        return s.size() >= n && s.compare(0, n, pfx) == 0;
+    }
+
+    static std::string trim_copy(const std::string & s, int32_t & out_indent) {
+        size_t i = 0;
+        int32_t ind = 0;
+        while (i < s.size() && (s[i] == ' ' || s[i] == '\t')) {
+            ind += (s[i] == '\t') ? 4 : 1;
+            ++i;
+        }
+        out_indent = ind;
+        size_t j = s.size();
+        while (j > i && (s[j - 1] == ' ' || s[j - 1] == '\t' || s[j - 1] == '\r')) {
+            --j;
+        }
+        return s.substr(i, j - i);
+    }
+
+    static int32_t net_braces(const std::string & s) {
+        int32_t d = 0;
+        bool in_sq = false, in_dq = false, esc = false;
+        for (char c : s) {
+            if (esc) { esc = false; continue; }
+            if (c == '\\') { esc = true; continue; }
+            if (c == '\'' && !in_dq) { in_sq = !in_sq; continue; }
+            if (c == '"'  && !in_sq) { in_dq = !in_dq; continue; }
+            if (!in_sq && !in_dq) {
+                if (c == '{') d += 1;
+                else if (c == '}') d -= 1;
+            }
+        }
+        return d;
+    }
+
+    static bool is_prose_start(const std::string & t) {
+        static const char * kProse[] = {
+            "Okay", "So ", "So,", "Wait", "Actually", "Let ", "Let'", "Now ", "Now,",
+            "First", "Second", "Third", "Then", "Next", "Finally", "However", "But ",
+            "Note ", "Note:", "Here ", "Here'", "The ", "This ", "That ", "These ",
+            "If the ", "If we ", "If a ", "If it ", "If you ", "For example", "In Python",
+            "We ", "I ", "Another ", "Testing", "Check ", "Checking", "Therefore", "Thus",
+            "Yes", "No,", "No!", "Hmm", "Oops", "Hold ", "Maybe", "Alternatively",
+        };
+        for (const char * p : kProse) {
+            if (starts_with(t, p)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    static bool is_top_level_decl(const std::string & t) {
+        static const char * kDecl[] = {
+            "def ", "async def ", "class ", "fn ", "pub fn ", "struct ", "impl ", "enum ",
+            "function ", "async function ", "export function ", "int ", "void ", "double ",
+            "float ", "bool ", "char ", "std::", "public ", "private ", "static ",
+        };
+        for (const char * p : kDecl) {
+            if (starts_with(t, p)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    static bool is_code_opener(const std::string & t) {
+        if (is_top_level_decl(t)) {
+            return true;
+        }
+        static const char * kOpen[] = {
+            "import ", "from ", "for ", "while ", "if ", "elif ", "else:", "try:", "except",
+            "finally:", "with ", "return", "assert ", "@", "#include", "const ", "let ", "var ",
+            "SELECT ", "CREATE ",
+        };
+        for (const char * p : kOpen) {
+            if (starts_with(t, p)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    void finish_line(const std::string & raw) {
+        int32_t ind = 0;
+        const std::string t = trim_copy(raw, ind);
+        if (starts_with(t, "```")) {
+            if (!in_fence) {
+                in_fence = true;
+                brace_depth = 0;
+                entered_code_on_piece = true;
+            } else {
+                in_fence = false;
+                in_inline = false;
+                brace_depth = 0;
+                exited_code_on_piece = true;
+            }
+            return;
+        }
+        if (in_fence) {
+            if (ind == 0 && brace_depth == 0 && is_top_level_decl(t)) {
+                top_level_decl_on_piece = true;
+            }
+            brace_depth = std::max<int32_t>(0, brace_depth + net_braces(t));
+            return;
+        }
+        if (t.empty()) {
+            if (in_inline && brace_depth == 0) {
+                in_inline = false;
+                exited_code_on_piece = true;
+            }
+            return;
+        }
+        const bool is_indented = (ind >= 2);
+        const bool prose       = is_prose_start(t);
+        const bool decl        = !prose && is_top_level_decl(t);
+        const bool opener      = !prose && is_code_opener(t);
+        if (in_inline) {
+            if (ind == 0 && brace_depth == 0 && decl) {
+                top_level_decl_on_piece = true;
+                brace_depth = std::max<int32_t>(0, brace_depth + net_braces(t));
+            } else if (is_indented || opener || brace_depth > 0 ||
+                       t[0] == '#' || t[0] == ')' || t[0] == ']' || t[0] == '}' ||
+                       starts_with(t, "//")) {
+                brace_depth = std::max<int32_t>(0, brace_depth + net_braces(t));
+            } else {
+                in_inline = false;
+                brace_depth = 0;
+                exited_code_on_piece = true;
+            }
+        } else {
+            if (decl || (!prose && (starts_with(t, "import ") || starts_with(t, "from ") ||
+                                    starts_with(t, "for ") || starts_with(t, "while ") ||
+                                    starts_with(t, "assert ") || starts_with(t, "#include")))) {
+                in_inline = true;
+                entered_code_on_piece = true;
+                brace_depth = std::max<int32_t>(0, net_braces(t));
+            }
+        }
+    }
+
+    void feed_piece(const std::string & piece) {
+        entered_code_on_piece   = false;
+        exited_code_on_piece    = false;
+        top_level_decl_on_piece = false;
+        for (char c : piece) {
+            if (c == '\n') {
+                finish_line(cur_line);
+                cur_line.clear();
+            } else {
+                cur_line.push_back(c);
+            }
+        }
+        // Early entry detection on first tokens of a code line before its newline arrives
+        if (!in_fence && !in_inline && cur_line.size() >= 3) {
+            int32_t ind = 0;
+            const std::string t = trim_copy(cur_line, ind);
+            if (starts_with(t, "```") || (!is_prose_start(t) && is_top_level_decl(t))) {
+                entered_code_on_piece = true;
+            }
+        }
+    }
+
+    void rebuild(const std::vector<std::string> & pieces) {
+        reset();
+        for (const auto & p : pieces) {
+            feed_piece(p);
+        }
+    }
 };
 
 std::string tok_to_piece_str(const llama_vocab * vocab, llama_token tok) {
@@ -2027,6 +2240,9 @@ llama_pantheon_gen_result llama_pantheon_generate(
         pantheon->reset_session(sess, anchor_ptr);
         eff_min_think   = pantheon->eff_min_think_tokens(sess);
         eff_max_rewinds = pantheon->eff_max_rewinds(sess);
+        if (eff_max_rewinds == 0 && cfg.code_max_rewinds >= 0) {
+            eff_max_rewinds = cfg.code_max_rewinds;
+        }
         min_unit_tokens = pantheon->min_unit_tokens();
         res.eff_min_think   = eff_min_think;
         res.eff_max_rewinds = eff_max_rewinds;
@@ -2044,29 +2260,84 @@ llama_pantheon_gen_result llama_pantheon_generate(
         cp0.gen_idx       = 0;
         cp0.abs_seq_len   = abs_len_0;
         cp0.reentry_tok   = prompt_tokens.back();
+        cp0.kind          = CP_PROMPT;
         cp0.snap          = std::move(snap_before_last);
         cp0.hidden_anchor.assign(h0_ptr, h0_ptr + n_embd);
         stack.push_back(std::move(cp0));
     }
 
-    auto stack_can_push = [&](int32_t gen_idx) -> bool {
+    code_block_tracker code_trk;
+
+    auto stack_can_push = [&](int32_t gen_idx, cp_kind kind) -> bool {
         if (stack.empty()) {
             return true;
         }
-        return (gen_idx - stack.back().gen_idx) >= min_unit_tokens;
+        const int32_t gap = gen_idx - stack.back().gen_idx;
+        if (cfg.code_struct_boundaries && (kind == CP_CODE_EXIT || kind == CP_PROSE_PARA)) {
+            return gap >= 4;
+        }
+        return gap >= min_unit_tokens;
     };
 
     auto stack_select_target = [&](int32_t cur_gen_idx, int32_t depth_back) -> boundary_cp * {
         std::vector<size_t> elig;
         for (size_t i = 0; i < stack.size(); ++i) {
+            const int32_t max_rw_u = (cfg.code_struct_boundaries && stack[i].kind == CP_CODE_EXIT)
+                ? 1
+                : cfg.max_rewinds_per_unit;
             if ((cur_gen_idx - stack[i].gen_idx) >= cfg.min_rewind_tokens &&
-                stack[i].rewind_count < cfg.max_rewinds_per_unit) {
+                stack[i].rewind_count < max_rw_u) {
                 elig.push_back(i);
             }
         }
         if (elig.empty()) {
             return nullptr;
         }
+        if (!cfg.code_struct_boundaries) {
+            const int32_t pick = std::clamp(depth_back, 0, (int32_t) elig.size() - 1);
+            return &stack[elig[elig.size() - 1 - (size_t) pick]];
+        }
+
+        // Code-Aware Structural BoundaryStack v2 target selection:
+        // 1. Inside an open code block -> snap atomically to latest eligible CP_CODE_ENTRY (or enclosing prose para)
+        if (code_trk.in_code()) {
+            std::vector<size_t> struct_elig;
+            for (size_t idx : elig) {
+                const cp_kind k = stack[idx].kind;
+                if (k == CP_CODE_ENTRY || k == CP_PROSE_PARA || k == CP_PROMPT) {
+                    struct_elig.push_back(idx);
+                }
+            }
+            if (!struct_elig.empty()) {
+                const int32_t pick = std::clamp(depth_back, 0, (int32_t) struct_elig.size() - 1);
+                return &stack[struct_elig[struct_elig.size() - 1 - (size_t) pick]];
+            }
+        }
+
+        // 2. Post-code dry-run guard: if a completed code block (CP_CODE_EXIT after CP_CODE_ENTRY) exists,
+        //    first rewind to CP_CODE_EXIT (keep working draft, prune bad dry-run); once retried, escalate to CP_CODE_ENTRY.
+        int32_t last_entry = -1, last_exit = -1;
+        for (int32_t i = (int32_t) stack.size() - 1; i >= 0; --i) {
+            if (last_exit  < 0 && stack[(size_t) i].kind == CP_CODE_EXIT)  last_exit  = i;
+            if (last_entry < 0 && stack[(size_t) i].kind == CP_CODE_ENTRY) last_entry = i;
+        }
+        if (last_exit > last_entry && last_exit >= 0) {
+            // If CP_CODE_EXIT is still eligible (first dry-run contradiction), land on it cleanly
+            for (size_t idx : elig) {
+                if ((int32_t) idx == last_exit) {
+                    return &stack[idx];
+                }
+            }
+            // Otherwise CP_CODE_EXIT already failed once -> escalate atomically to CP_CODE_ENTRY (full draft rewrite)
+            for (int32_t j = (int32_t) elig.size() - 1; j >= 0; --j) {
+                const size_t idx = elig[(size_t) j];
+                if (stack[idx].kind == CP_CODE_ENTRY || stack[idx].kind == CP_PROSE_PARA || stack[idx].kind == CP_PROMPT) {
+                    return &stack[idx];
+                }
+            }
+        }
+
+        // 3. Pre-code prose -> standard depth_back over clean prose checkpoints
         const int32_t pick = std::clamp(depth_back, 0, (int32_t) elig.size() - 1);
         return &stack[elig[elig.size() - 1 - (size_t) pick]];
     };
@@ -2261,9 +2532,32 @@ llama_pantheon_gen_result llama_pantheon_generate(
             }
         }
 
+        if (cfg.code_struct_boundaries && use_pantheon && in_think) {
+            code_trk.feed_piece(piece);
+            if ((code_trk.entered_code_on_piece || code_trk.top_level_decl_on_piece) &&
+                stack.size() > 1 && ((int32_t) gen_ids.size() - stack.back().gen_idx) <= 24) {
+                stack.back().kind = CP_CODE_ENTRY;
+            }
+        }
+
         const char * b_reason = (use_pantheon && in_think) ? llama_pantheon::classify_boundary(prev_tail, piece) : nullptr;
+        cp_kind push_kind = CP_PROSE_UNIT;
+        bool suppress_cp = false;
+        if (cfg.code_struct_boundaries && use_pantheon && in_think && b_reason != nullptr) {
+            if (code_trk.exited_code_on_piece) {
+                push_kind = CP_CODE_EXIT;
+            } else if (code_trk.in_code()) {
+                suppress_cp = true;
+                res.n_mid_code_suppressed += 1;
+            } else if (std::strcmp(b_reason, "paragraph") == 0) {
+                push_kind = CP_PROSE_PARA;
+            } else {
+                push_kind = CP_PROSE_UNIT;
+            }
+        }
         recr_snap_guard snap_before_nxt;
-        if (use_pantheon && in_think && b_reason != nullptr && !crystal_active && stack_can_push((int32_t) gen_ids.size())) {
+        if (use_pantheon && in_think && b_reason != nullptr && !suppress_cp && !crystal_active &&
+            stack_can_push((int32_t) gen_ids.size(), push_kind)) {
             const int64_t tsn = pnow();
             llama_recr_snap * reuse_s = nullptr;
             if (!free_gpu_snaps.empty()) {
@@ -2330,6 +2624,7 @@ llama_pantheon_gen_result llama_pantheon_generate(
             cp.abs_seq_len   = cur_pos - 1;
             cp.reentry_tok   = nxt;
             cp.rewind_count  = pos_rewind_counts[cp.gen_idx];
+            cp.kind          = push_kind;
             cp.snap          = std::move(snap_before_nxt);
             cp.hidden_anchor.assign(h_t, h_t + n_embd);
             stack.push_back(std::move(cp));
@@ -2455,18 +2750,22 @@ llama_pantheon_gen_result llama_pantheon_generate(
 
                     recr_snap_guard snap_t2(llama_recr_snap_capture(ctx, 0));
                     const auto & alphas = pantheon->gdn_alphas();
+                    const bool across_code = cfg.code_struct_boundaries &&
+                        (target->kind == CP_CODE_ENTRY || code_trk.in_code());
+                    const bool use_code_alpha = across_code && cfg.code_rewind_alpha >= 0.0f;
                     const bool ok_rw = llama_recr_rewind_blend(
                         ctx, 0, target->abs_seq_len,
                         target->snap.ptr, snap_t2.ptr,
-                        alphas.empty() ? nullptr : alphas.data(),
-                        (int32_t) alphas.size(),
-                        cfg.default_gdn_alpha,
+                        (use_code_alpha || alphas.empty()) ? nullptr : alphas.data(),
+                        (use_code_alpha || alphas.empty()) ? 0 : (int32_t) alphas.size(),
+                        use_code_alpha ? cfg.code_rewind_alpha : cfg.default_gdn_alpha,
                         cfg.norm_preserve);
                     if (ok_rw) {
                         const int32_t     t_gen_idx   = target->gen_idx;
                         const int32_t     rw_len      = std::max<int32_t>(1, (int32_t) gen_ids.size() - t_gen_idx);
                         const llama_pos   t_abs_len   = target->abs_seq_len;
                         const llama_token re_tok      = target->reentry_tok;
+                        const cp_kind     t_kind      = target->kind;
                         target->rewind_count += 1;
                         pos_rewind_counts[t_gen_idx] = target->rewind_count;
 
@@ -2475,6 +2774,9 @@ llama_pantheon_gen_result llama_pantheon_generate(
                         }
                         gen_ids.resize((size_t) t_gen_idx);
                         gen_pieces.resize((size_t) t_gen_idx);
+                        if (cfg.code_struct_boundaries) {
+                            code_trk.rebuild(gen_pieces);
+                        }
                         close_think_armed = false;
                         last_delphi_prob  = -1.0f;
                         prev_recr_state.reset();
@@ -2488,6 +2790,7 @@ llama_pantheon_gen_result llama_pantheon_generate(
                         cur_pos = t_abs_len + 1;
                         res.total_fwd_steps += 1;
                         res.n_rewinds += 1;
+                        res.rewind_kinds.push_back(cp_kind_name(t_kind));
                         rw_fwd_steps.push_back(res.total_fwd_steps);
                         if (cfg.rw_temp_mode == LLAMA_PANTHEON_RW_TEMP_BURST) {
                             burst_remaining = std::clamp(
