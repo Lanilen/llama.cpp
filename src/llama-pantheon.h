@@ -169,6 +169,7 @@ struct llama_pantheon_gen_config {
     bool                        require_substantive  = true;
     std::function<void(bool)> on_think_changed;
     std::function<void(int32_t &, bool &)> on_step_telemetry;
+    std::function<void(int32_t &, bool &, float &, float &)> on_step_telemetry_full;
 };
 
 struct llama_pantheon_gen_result {

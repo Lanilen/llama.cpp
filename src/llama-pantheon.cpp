@@ -18,7 +18,12 @@
 #include <regex>
 #include <unordered_map>
 #include <unordered_set>
-#include <unordered_map>
+#ifdef _OPENMP
+#include <omp.h>
+#endif
+#if defined(__F16C__) && defined(__AVX2__)
+#include <immintrin.h>
+#endif
 
 // ============================================================================
 // Recurrent / GDN host snapshot, features, and norm-preserved gated rewind API
@@ -33,9 +38,157 @@ struct llama_recr_snap {
         std::vector<float>   s_f32;   // float32 matrix state [n_heads * head_elems]
     };
     std::vector<layer_snap> layers;
+
+    // Optional on-GPU backing (eliminates 48 MiB GPU->CPU PCIe stalls on boundary checkpoints)
+    bool                       on_gpu = false;
+    ggml_context_ptr           dev_ctx;
+    ggml_backend_buffer_ptr    dev_buf;
+    std::vector<ggml_tensor *> dev_r;
+    std::vector<ggml_tensor *> dev_s;
 };
 
-static llama_memory_recurrent * get_recr_mem(const llama_context * ctx, llama_kv_cache ** out_attn = nullptr) {
+static llama_memory_recurrent * get_recr_mem(const llama_context * ctx, llama_kv_cache ** out_attn = nullptr);
+static int32_t find_seq_cell(const llama_memory_recurrent * mr, llama_seq_id seq_id);
+
+static void recr_snap_ensure_host(const llama_recr_snap * snap_c) {
+    if (!snap_c || !snap_c->on_gpu) {
+        return;
+    }
+    auto * snap = const_cast<llama_recr_snap *>(snap_c);
+    for (size_t i = 0; i < snap->layers.size(); ++i) {
+        auto & ls = snap->layers[i];
+        if (i < snap->dev_r.size() && snap->dev_r[i] && ls.r_bytes.empty()) {
+            const size_t nb = ggml_nbytes(snap->dev_r[i]);
+            ls.r_bytes.resize(nb);
+            ggml_backend_tensor_get(snap->dev_r[i], ls.r_bytes.data(), 0, nb);
+        }
+        if (i < snap->dev_s.size() && snap->dev_s[i] && ls.s_f32.empty()) {
+            const size_t n_elems = (size_t) ggml_nelements(snap->dev_s[i]);
+            ls.s_f32.resize(n_elems);
+            ggml_backend_tensor_get(snap->dev_s[i], ls.s_f32.data(), 0, n_elems * sizeof(float));
+        }
+    }
+}
+
+static llama_recr_snap * recr_snap_capture_gpu(
+        llama_context * ctx,
+        llama_seq_id seq_id,
+        llama_recr_snap * reuse = nullptr) {
+    llama_memory_recurrent * mr = get_recr_mem(ctx);
+    if (!mr) {
+        return nullptr;
+    }
+    ctx->synchronize();
+    const int32_t cell = find_seq_cell(mr, seq_id);
+    if (cell < 0) {
+        return nullptr;
+    }
+    const auto & hp        = ctx->get_model().hparams;
+    const int32_t n_heads  = hp.ssm_dt_rank > 0 ? (int32_t) hp.ssm_dt_rank : 1;
+    const int64_t n_embd_s = hp.n_embd_s();
+    const int32_t h_elems  = n_heads > 0 ? (int32_t) (n_embd_s / n_heads) : (int32_t) n_embd_s;
+
+    ggml_backend_buffer_type_t buft = nullptr;
+    std::vector<int32_t> active_il;
+    for (size_t il = 0; il < mr->s_l.size(); ++il) {
+        ggml_tensor * s = mr->s_l[il];
+        ggml_tensor * r = mr->r_l[il];
+        if (!s && !r) {
+            continue;
+        }
+        if (s && s->buffer && !ggml_backend_buffer_is_host(s->buffer) && s->type == GGML_TYPE_F32) {
+            if (!buft) {
+                buft = ggml_backend_buffer_get_type(s->buffer);
+            } else if (ggml_backend_buffer_get_type(s->buffer) != buft) {
+                return llama_recr_snap_capture(ctx, seq_id);
+            }
+        } else if (s) {
+            return llama_recr_snap_capture(ctx, seq_id);
+        }
+        active_il.push_back((int32_t) il);
+    }
+    if (!buft || active_il.empty()) {
+        return llama_recr_snap_capture(ctx, seq_id);
+    }
+
+    llama_recr_snap * snap = reuse;
+    const bool can_reuse = (snap != nullptr && snap->on_gpu && snap->layers.size() == active_il.size() && snap->dev_buf != nullptr);
+    if (!can_reuse) {
+        delete snap;
+        snap = new llama_recr_snap();
+        snap->on_gpu = true;
+        const size_t nL = active_il.size();
+        ggml_init_params sp = {
+            /*mem_size=*/   (2 * nL + 8) * ggml_tensor_overhead(),
+            /*mem_buffer=*/ nullptr,
+            /*no_alloc=*/   true,
+        };
+        snap->dev_ctx.reset(ggml_init(sp));
+        if (!snap->dev_ctx) {
+            delete snap;
+            return llama_recr_snap_capture(ctx, seq_id);
+        }
+        snap->layers.resize(nL);
+        snap->dev_r.assign(nL, nullptr);
+        snap->dev_s.assign(nL, nullptr);
+        for (size_t i = 0; i < nL; ++i) {
+            const int32_t il = active_il[i];
+            snap->layers[i].layer_idx  = il;
+            snap->layers[i].n_heads    = n_heads;
+            snap->layers[i].head_elems = h_elems;
+            if (mr->r_l[(size_t) il]) {
+                snap->dev_r[i] = ggml_new_tensor_1d(snap->dev_ctx.get(), mr->r_l[(size_t) il]->type, mr->r_l[(size_t) il]->ne[0]);
+            }
+            if (mr->s_l[(size_t) il]) {
+                snap->dev_s[i] = ggml_new_tensor_1d(snap->dev_ctx.get(), GGML_TYPE_F32, n_embd_s);
+            }
+        }
+        snap->dev_buf.reset(ggml_backend_alloc_ctx_tensors_from_buft(snap->dev_ctx.get(), buft));
+        if (!snap->dev_buf) {
+            delete snap;
+            return llama_recr_snap_capture(ctx, seq_id);
+        }
+    } else {
+        for (auto & ls : snap->layers) {
+            ls.r_bytes.clear();
+            ls.s_f32.clear();
+        }
+    }
+
+    // Build temporary view tensors for the sequence cell and copy all layers in one batched GPU->GPU call
+    const size_t nL = active_il.size();
+    ggml_init_params vp = {
+        /*mem_size=*/   (2 * nL + 8) * ggml_tensor_overhead(),
+        /*mem_buffer=*/ nullptr,
+        /*no_alloc=*/   true,
+    };
+    ggml_context_ptr vctx(ggml_init(vp));
+    std::vector<const ggml_tensor *> srcs;
+    std::vector<ggml_tensor *>       dsts;
+    srcs.reserve(2 * nL);
+    dsts.reserve(2 * nL);
+    for (size_t i = 0; i < nL; ++i) {
+        const int32_t il = active_il[i];
+        if (snap->dev_r[i] && mr->r_l[(size_t) il]) {
+            ggml_tensor * r_full = mr->r_l[(size_t) il];
+            ggml_tensor * r_view = ggml_view_1d(vctx.get(), r_full, r_full->ne[0], (size_t) cell * r_full->nb[1]);
+            srcs.push_back(r_view);
+            dsts.push_back(snap->dev_r[i]);
+        }
+        if (snap->dev_s[i] && mr->s_l[(size_t) il]) {
+            ggml_tensor * s_full = mr->s_l[(size_t) il];
+            ggml_tensor * s_view = ggml_view_1d(vctx.get(), s_full, n_embd_s, (size_t) cell * s_full->nb[1]);
+            srcs.push_back(s_view);
+            dsts.push_back(snap->dev_s[i]);
+        }
+    }
+    if (!srcs.empty()) {
+        ggml_backend_tensor_copy_n(srcs.data(), dsts.data(), srcs.size());
+    }
+    return snap;
+}
+
+static llama_memory_recurrent * get_recr_mem(const llama_context * ctx, llama_kv_cache ** out_attn) {
     if (out_attn) {
         *out_attn = nullptr;
     }
@@ -241,6 +394,8 @@ bool llama_recr_rewind_blend(
     if (!snap_t0) {
         return false;
     }
+    recr_snap_ensure_host(snap_t0);
+    recr_snap_ensure_host(snap_t2);
     const int32_t cell = find_seq_cell(mr, seq_id);
     if (cell < 0) {
         return false;
@@ -410,12 +565,60 @@ void layernorm_vec(const float * x, const float * w, const float * b, int32_t d,
 }
 
 // W is row-major [out_dim, in_dim]
-void linear_vec(const float * x, const float * W, const float * b, int32_t in_dim, int32_t out_dim, float * out) {
+void linear_vec(const float * __restrict__ x, const float * __restrict__ W, const float * __restrict__ b, int32_t in_dim, int32_t out_dim, float * __restrict__ out) {
     for (int32_t o = 0; o < out_dim; ++o) {
-        const float * wrow = W + (size_t) o * (size_t) in_dim;
-        float acc = b ? b[o] : 0.0f;
-        for (int32_t i = 0; i < in_dim; ++i) {
+        const float * __restrict__ wrow = W + (size_t) o * (size_t) in_dim;
+        float a0 = b ? b[o] : 0.0f;
+        float a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+        int32_t i = 0;
+        const int32_t n4 = in_dim & ~3;
+        for (; i < n4; i += 4) {
+            a0 += wrow[i + 0] * x[i + 0];
+            a1 += wrow[i + 1] * x[i + 1];
+            a2 += wrow[i + 2] * x[i + 2];
+            a3 += wrow[i + 3] * x[i + 3];
+        }
+        float acc = (a0 + a1) + (a2 + a3);
+        for (; i < in_dim; ++i) {
             acc += wrow[i] * x[i];
+        }
+        out[o] = acc;
+    }
+}
+
+// F16 weight matvec [out_dim, in_dim] with AVX2+F16C+FMA (halves L3 footprint on d_model=4096)
+void linear_vec_f16(const float * __restrict__ x, const ggml_fp16_t * __restrict__ W, const float * __restrict__ b, int32_t in_dim, int32_t out_dim, float * __restrict__ out) {
+    for (int32_t o = 0; o < out_dim; ++o) {
+        const ggml_fp16_t * __restrict__ wrow = W + (size_t) o * (size_t) in_dim;
+        float acc = b ? b[o] : 0.0f;
+        int32_t i = 0;
+#if defined(__F16C__) && defined(__AVX2__)
+        __m256 v0 = _mm256_setzero_ps();
+        __m256 v1 = _mm256_setzero_ps();
+        const int32_t n16 = in_dim & ~15;
+        for (; i < n16; i += 16) {
+            __m256 w0 = _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *) (wrow + i)));
+            __m256 w1 = _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *) (wrow + i + 8)));
+            __m256 x0 = _mm256_loadu_ps(x + i);
+            __m256 x1 = _mm256_loadu_ps(x + i + 8);
+#ifdef __FMA__
+            v0 = _mm256_fmadd_ps(w0, x0, v0);
+            v1 = _mm256_fmadd_ps(w1, x1, v1);
+#else
+            v0 = _mm256_add_ps(v0, _mm256_mul_ps(w0, x0));
+            v1 = _mm256_add_ps(v1, _mm256_mul_ps(w1, x1));
+#endif
+        }
+        v0 = _mm256_add_ps(v0, v1);
+        __m128 lo = _mm256_castps256_ps128(v0);
+        __m128 hi = _mm256_extractf128_ps(v0, 1);
+        __m128 s4 = _mm_add_ps(lo, hi);
+        s4 = _mm_hadd_ps(s4, s4);
+        s4 = _mm_hadd_ps(s4, s4);
+        acc += _mm_cvtss_f32(s4);
+#endif
+        for (; i < in_dim; ++i) {
+            acc += ggml_fp16_to_fp32(wrow[i]) * x[i];
         }
         out[o] = acc;
     }
@@ -434,6 +637,7 @@ struct expert_weights {
     std::vector<float> norm_dh;
     std::vector<float> proj_h_w, proj_h_b;
     std::vector<float> proj_dh_w, proj_dh_b;
+    std::vector<ggml_fp16_t> proj_h_w16, proj_dh_w16;
     std::vector<float> norm_gdn_w, norm_gdn_b;
     std::vector<float> norm_sc_w, norm_sc_b;
     std::vector<float> fc1_w, fc1_b;
@@ -449,23 +653,29 @@ struct expert_weights {
             std::vector<float> & gru_h,
             float & out_pull_logit,
             std::vector<float> & out_depth_logits) const {
-        std::vector<float> dh((size_t) d_model);
+        thread_local std::vector<float> dh, nh, ndh, feat, gzero, x, gi, gh;
+        dh.resize((size_t) d_model);
         for (int32_t i = 0; i < d_model; ++i) {
             dh[(size_t) i] = h_t[i] - h_t0[i];
         }
 
-        std::vector<float> nh((size_t) d_model), ndh((size_t) d_model);
+        nh.resize((size_t) d_model);
+        ndh.resize((size_t) d_model);
         rmsnorm_vec(h_t, norm_h.data(), d_model, nh.data());
         rmsnorm_vec(dh.data(), norm_dh.data(), d_model, ndh.data());
 
         const int32_t in_dim = 2 * bottleneck + gdn_dim + scalar_dim;
-        std::vector<float> feat((size_t) in_dim, 0.0f);
-        linear_vec(nh.data(),  proj_h_w.data(),  proj_h_b.data(),  d_model, bottleneck, feat.data());
-        linear_vec(ndh.data(), proj_dh_w.data(), proj_dh_b.data(), d_model, bottleneck, feat.data() + bottleneck);
+        feat.resize((size_t) in_dim);
+        if (!proj_h_w16.empty() && !proj_dh_w16.empty()) {
+            linear_vec_f16(nh.data(),  proj_h_w16.data(),  proj_h_b.data(),  d_model, bottleneck, feat.data());
+            linear_vec_f16(ndh.data(), proj_dh_w16.data(), proj_dh_b.data(), d_model, bottleneck, feat.data() + bottleneck);
+        } else {
+            linear_vec(nh.data(),  proj_h_w.data(),  proj_h_b.data(),  d_model, bottleneck, feat.data());
+            linear_vec(ndh.data(), proj_dh_w.data(), proj_dh_b.data(), d_model, bottleneck, feat.data() + bottleneck);
+        }
 
         int32_t off = 2 * bottleneck;
         if (gdn_dim > 0) {
-            std::vector<float> gzero;
             const float * gsrc = gdn_feat;
             if (!gsrc) {
                 gzero.assign((size_t) gdn_dim, 0.0f);
@@ -476,7 +686,7 @@ struct expert_weights {
         }
         layernorm_vec(sc_feat, norm_sc_w.data(), norm_sc_b.data(), scalar_dim, feat.data() + off);
 
-        std::vector<float> x((size_t) hidden);
+        x.resize((size_t) hidden);
         linear_vec(feat.data(), fc1_w.data(), fc1_b.data(), in_dim, hidden, x.data());
         for (int32_t i = 0; i < hidden; ++i) {
             x[(size_t) i] = fast_silu(x[(size_t) i]);
@@ -487,7 +697,8 @@ struct expert_weights {
                 gru_h.assign((size_t) hidden, 0.0f);
             }
             const int32_t H = hidden;
-            std::vector<float> gi((size_t) (3 * H)), gh((size_t) (3 * H));
+            gi.resize((size_t) (3 * H));
+            gh.resize((size_t) (3 * H));
             linear_vec(x.data(),     gru_w_ih.data(), gru_b_ih.data(), H, 3 * H, gi.data());
             linear_vec(gru_h.data(), gru_w_hh.data(), gru_b_hh.data(), H, 3 * H, gh.data());
             for (int32_t i = 0; i < H; ++i) {
@@ -627,6 +838,16 @@ bool load_expert(
     ok &= load_tensor_f32(gctx, fp, data_off, pfx + ".proj_h.bias",      e.proj_h_b);
     ok &= load_tensor_f32(gctx, fp, data_off, pfx + ".proj_dh.weight",   e.proj_dh_w);
     ok &= load_tensor_f32(gctx, fp, data_off, pfx + ".proj_dh.bias",     e.proj_dh_b);
+    if (ok && d_model >= 2048) {
+        e.proj_h_w16.resize(e.proj_h_w.size());
+        for (size_t i = 0; i < e.proj_h_w.size(); ++i) {
+            e.proj_h_w16[i] = ggml_fp32_to_fp16(e.proj_h_w[i]);
+        }
+        e.proj_dh_w16.resize(e.proj_dh_w.size());
+        for (size_t i = 0; i < e.proj_dh_w.size(); ++i) {
+            e.proj_dh_w16[i] = ggml_fp32_to_fp16(e.proj_dh_w[i]);
+        }
+    }
     if (gdn_dim > 0) {
         ok &= load_tensor_f32(gctx, fp, data_off, pfx + ".norm_gdn.weight", e.norm_gdn_w);
         ok &= load_tensor_f32(gctx, fp, data_off, pfx + ".norm_gdn.bias",   e.norm_gdn_b);
@@ -1029,32 +1250,109 @@ llama_pantheon_eval_out llama_pantheon::step(
     };
 
     llama_pantheon_eval_out out;
-    std::vector<float> dl;
+    const bool run_onset  = pimpl->has_onset;
+    const bool run_delphi = pimpl->has_delphi && si.delphi_enabled && in_think;
 
-    // 1. strict_pre MoE
-    float pre_pl = 0.0f;
-    step_moe(pimpl->strict_pre, si.route_w_pre, h_t, h_t0, gdn_feat, sc_arr, si.pre_oly_h, si.pre_exp_h, pimpl->max_depth, pre_pl, dl);
-    out.pre_prob = fast_sigmoid(pre_pl);
-    if (pimpl->has_trained_depth && !dl.empty()) {
-        out.pre_depth = (int32_t) (std::max_element(dl.begin(), dl.end()) - dl.begin());
-    } else {
-        out.pre_depth = 0;
+    // Flatten all independent experts (strict_pre Olympus+top-k, onset Olympus+top-k, Delphi)
+    // and evaluate them in parallel across CPU threads via OpenMP.
+    struct exp_job {
+        const expert_weights * w = nullptr;
+        std::vector<float>   * h = nullptr;
+        float                  pl = 0.0f;
+        std::vector<float>     dl;
+    };
+    std::vector<exp_job> jobs;
+    jobs.reserve(8);
+
+    int pre_oly_idx = -1;
+    std::vector<std::pair<int, float>> pre_exp_idx;
+    if (pimpl->strict_pre.has_olympus) {
+        pre_oly_idx = (int) jobs.size();
+        jobs.push_back({ &pimpl->strict_pre.olympus, &si.pre_oly_h, 0.0f, {} });
     }
-    if (out.pre_prob >= si.pre_thr) {
-        si.pre_streak += 1;
-        if (si.pre_streak >= 2) {
-            si.pre_streak = 0;
-            out.pre_triggered = true;
+    for (size_t i = 0; i < pimpl->strict_pre.experts.size(); ++i) {
+        const float wi = i < si.route_w_pre.size() ? si.route_w_pre[i] : 0.0f;
+        if (wi != 0.0f) {
+            pre_exp_idx.push_back({ (int) jobs.size(), wi });
+            jobs.push_back({ &pimpl->strict_pre.experts[i], &si.pre_exp_h[i], 0.0f, {} });
         }
-    } else {
-        si.pre_streak = 0;
     }
 
-    // 2. onset MoE (kept synchronized every step so its GRU stays warm)
-    if (pimpl->has_onset) {
-        float onset_pl = 0.0f;
-        step_moe(pimpl->onset, si.route_w_onset, h_t, h_t0, gdn_feat, sc_arr, si.onset_oly_h, si.onset_exp_h, pimpl->max_depth, onset_pl, dl);
-        out.onset_prob = fast_sigmoid(onset_pl);
+    int onset_oly_idx = -1;
+    std::vector<std::pair<int, float>> onset_exp_idx;
+    if (run_onset) {
+        if (pimpl->onset.has_olympus) {
+            onset_oly_idx = (int) jobs.size();
+            jobs.push_back({ &pimpl->onset.olympus, &si.onset_oly_h, 0.0f, {} });
+        }
+        for (size_t i = 0; i < pimpl->onset.experts.size(); ++i) {
+            const float wi = i < si.route_w_onset.size() ? si.route_w_onset[i] : 0.0f;
+            if (wi != 0.0f) {
+                onset_exp_idx.push_back({ (int) jobs.size(), wi });
+                jobs.push_back({ &pimpl->onset.experts[i], &si.onset_exp_h[i], 0.0f, {} });
+            }
+        }
+    }
+
+    int delphi_idx = -1;
+    if (run_delphi) {
+        delphi_idx = (int) jobs.size();
+        jobs.push_back({ &pimpl->delphi, &si.delphi_h, 0.0f, {} });
+    }
+
+    const int n_jobs = (int) jobs.size();
+#ifdef _OPENMP
+    #pragma omp parallel for schedule(static) num_threads(std::min(n_jobs, 4)) if(n_jobs >= 2)
+#endif
+    for (int j = 0; j < n_jobs; ++j) {
+        jobs[(size_t) j].w->step(h_t, h_t0, gdn_feat, sc_arr, *jobs[(size_t) j].h, jobs[(size_t) j].pl, jobs[(size_t) j].dl);
+    }
+
+    // 1. Reduce strict_pre MoE
+    {
+        float pull_acc = 0.0f;
+        std::vector<float> dl((size_t) pimpl->max_depth, 0.0f);
+        for (const auto & kv : pre_exp_idx) {
+            const auto & jb = jobs[(size_t) kv.first];
+            pull_acc += kv.second * jb.pl;
+            for (int32_t d = 0; d < pimpl->max_depth; ++d) {
+                dl[(size_t) d] += kv.second * jb.dl[(size_t) d];
+            }
+        }
+        if (pre_oly_idx >= 0) {
+            const auto & jb = jobs[(size_t) pre_oly_idx];
+            pull_acc = jb.pl + pimpl->strict_pre.residual_scale * pull_acc;
+            for (int32_t d = 0; d < pimpl->max_depth; ++d) {
+                dl[(size_t) d] = jb.dl[(size_t) d] + pimpl->strict_pre.residual_scale * dl[(size_t) d];
+            }
+        }
+        out.pre_prob = fast_sigmoid(pull_acc);
+        if (pimpl->has_trained_depth && !dl.empty()) {
+            out.pre_depth = (int32_t) (std::max_element(dl.begin(), dl.end()) - dl.begin());
+        } else {
+            out.pre_depth = 0;
+        }
+        if (out.pre_prob >= si.pre_thr) {
+            si.pre_streak += 1;
+            if (si.pre_streak >= 2) {
+                si.pre_streak = 0;
+                out.pre_triggered = true;
+            }
+        } else {
+            si.pre_streak = 0;
+        }
+    }
+
+    // 2. Reduce onset MoE
+    if (run_onset) {
+        float pull_acc = 0.0f;
+        for (const auto & kv : onset_exp_idx) {
+            pull_acc += kv.second * jobs[(size_t) kv.first].pl;
+        }
+        if (onset_oly_idx >= 0) {
+            pull_acc = jobs[(size_t) onset_oly_idx].pl + pimpl->onset.residual_scale * pull_acc;
+        }
+        out.onset_prob = fast_sigmoid(pull_acc);
         if (out.onset_prob >= si.onset_thr) {
             si.onset_streak += 1;
             if (si.onset_streak >= 2) {
@@ -1066,11 +1364,9 @@ llama_pantheon_eval_out llama_pantheon::step(
         }
     }
 
-    // 3. Delphi convergence oracle (strictly inside <think>)
-    if (pimpl->has_delphi && si.delphi_enabled && in_think) {
-        float dpl = 0.0f;
-        pimpl->delphi.step(h_t, h_t0, gdn_feat, sc_arr, si.delphi_h, dpl, dl);
-        out.delphi_prob = fast_sigmoid(dpl);
+    // 3. Delphi convergence oracle
+    if (delphi_idx >= 0) {
+        out.delphi_prob = fast_sigmoid(jobs[(size_t) delphi_idx].pl);
         if (out.delphi_prob >= si.delphi_thr) {
             si.delphi_streak += 1;
             if (si.delphi_streak >= 3) {
@@ -1265,26 +1561,42 @@ void compute_logit_scalars(const float * logits, int32_t n_vocab, llama_pantheon
     sc.margin    = (float) (p1 - p2);
 }
 
-// Fast on-GPU recurrent GDN state feature extractor (runs 18-layer reduction on GPU, transfers 288 bytes instead of 18 MB/tok).
+// Fast batched on-GPU recurrent GDN state feature extractor:
+// Packs all linear layers into contiguous [8192, 1, nL * n_blocks] tensors via one batched
+// GPU->GPU ggml_backend_tensor_copy_n and computes s_sq, dot0, dotp via 3 fused ggml_mul_mat
+// dot-product kernels (ZERO 48 MiB intermediate VRAM buffers, 9 GPU ops total).
 struct recr_feat_gpu {
-    ggml_backend_t             backend     = nullptr;
-    llama_memory_recurrent *   mr          = nullptr;
-    std::vector<int32_t>       layer_ids;
-    int64_t                    n_embd_s    = 0;
-    int32_t                    built_cell  = -1;
-    bool                       has_prev    = false;
-    const llama_recr_snap *    last_t0     = nullptr;
-    std::vector<double>        t0_norms;
+    ggml_backend_t                   backend     = nullptr;
+    llama_memory_recurrent *         mr          = nullptr;
+    std::vector<int32_t>             layer_ids;
+    int64_t                          n_embd_s    = 0;
+    int64_t                          block_k     = 8192;
+    int64_t                          n_blocks    = 0;
+    int32_t                          built_cell  = -1;
+    bool                             has_prev    = false;
+    const llama_recr_snap *          last_t0     = nullptr;
+    int32_t                          last_t0_uid = -1;
+    std::vector<double>              t0_sq;
+    std::vector<double>              t0_norms;
+    std::vector<double>              prev_sq;
 
-    ggml_context_ptr           state_ctx;
-    ggml_backend_buffer_ptr    state_buf;
-    std::vector<ggml_tensor *> dev_t0;
-    std::vector<ggml_tensor *> dev_prev;
+    ggml_context_ptr                 state_ctx;
+    ggml_backend_buffer_ptr          state_buf;
+    ggml_tensor *                    dev_cur_all  = nullptr; // [block_k, 1, nL * n_blocks]
+    ggml_tensor *                    dev_t0_all   = nullptr; // [block_k, 1, nL * n_blocks]
+    ggml_tensor *                    dev_prev_all = nullptr; // [block_k, 1, nL * n_blocks]
+    std::vector<ggml_tensor *>       dev_cur_v;              // [nL] 1D views into dev_cur_all
+    std::vector<ggml_tensor *>       dev_t0_v;               // [nL] 1D views into dev_t0_all
 
-    ggml_context_ptr           graph_ctx;
-    ggml_backend_buffer_ptr    graph_buf;
-    ggml_cgraph *              gf          = nullptr;
-    ggml_tensor *              out_scalars = nullptr;
+    ggml_context_ptr                 cell_vctx;
+    std::vector<const ggml_tensor *> live_s_src;             // [nL] cell views into mr->s_l
+
+    ggml_context_ptr                 graph_ctx;
+    ggml_backend_buffer_ptr          graph_buf;
+    ggml_cgraph *                    gf          = nullptr;
+    ggml_tensor *                    out_scalars = nullptr;  // [3, nL]
+    ggml_cgraph *                    gf_t0       = nullptr;
+    ggml_tensor *                    out_t0_sq   = nullptr;  // [1, nL]
 
     bool init(llama_context * ctx) {
         mr = get_recr_mem(ctx);
@@ -1300,6 +1612,16 @@ struct recr_feat_gpu {
         if (layer_ids.empty()) {
             return false;
         }
+        n_embd_s = ctx->get_model().hparams.n_embd_s();
+        if (n_embd_s >= 8192 && (n_embd_s % 8192) == 0) {
+            block_k = 8192;
+        } else if (n_embd_s >= 1024 && (n_embd_s % 512) == 0) {
+            block_k = 512;
+        } else {
+            return false;
+        }
+        n_blocks = n_embd_s / block_k;
+
         ggml_tensor * s0 = mr->s_l[(size_t) layer_ids[0]];
         if (!s0 || !s0->buffer || s0->type != GGML_TYPE_F32 || ggml_backend_buffer_is_host(s0->buffer)) {
             return false;
@@ -1308,7 +1630,6 @@ struct recr_feat_gpu {
         if (!dev) {
             return false;
         }
-        // Verify all recurrent s_l tensors share this device and find matching backend in ctx->get_sched()
         for (int32_t il : layer_ids) {
             ggml_tensor * si = mr->s_l[(size_t) il];
             if (!si || !si->buffer || si->type != GGML_TYPE_F32 ||
@@ -1329,10 +1650,9 @@ struct recr_feat_gpu {
             return false;
         }
 
-        n_embd_s = ctx->get_model().hparams.n_embd_s();
         const size_t nL = layer_ids.size();
         ggml_init_params sp = {
-            /*mem_size=*/   (2 * nL + 8) * ggml_tensor_overhead(),
+            /*mem_size=*/   (2 * nL + 16) * ggml_tensor_overhead(),
             /*mem_buffer=*/ nullptr,
             /*no_alloc=*/   true,
         };
@@ -1340,83 +1660,83 @@ struct recr_feat_gpu {
         if (!state_ctx) {
             return false;
         }
-        dev_t0.resize(nL);
-        dev_prev.resize(nL);
-        t0_norms.assign(nL, 1e-6);
-        for (size_t i = 0; i < nL; ++i) {
-            dev_t0[i]   = ggml_new_tensor_1d(state_ctx.get(), GGML_TYPE_F32, n_embd_s);
-            dev_prev[i] = ggml_new_tensor_1d(state_ctx.get(), GGML_TYPE_F32, n_embd_s);
-        }
+        dev_cur_all  = ggml_new_tensor_3d(state_ctx.get(), GGML_TYPE_F32, block_k, 1, (int64_t) nL * n_blocks);
+        dev_t0_all   = ggml_new_tensor_3d(state_ctx.get(), GGML_TYPE_F32, block_k, 1, (int64_t) nL * n_blocks);
+        dev_prev_all = ggml_new_tensor_3d(state_ctx.get(), GGML_TYPE_F32, block_k, 1, (int64_t) nL * n_blocks);
         state_buf.reset(ggml_backend_alloc_ctx_tensors(state_ctx.get(), backend));
         if (!state_buf) {
             return false;
         }
-        // Zero-init dev_t0 and dev_prev
-        std::vector<float> zeros((size_t) n_embd_s, 0.0f);
-        for (size_t i = 0; i < nL; ++i) {
-            ggml_backend_tensor_set(dev_t0[i],   zeros.data(), 0, zeros.size() * sizeof(float));
-            ggml_backend_tensor_set(dev_prev[i], zeros.data(), 0, zeros.size() * sizeof(float));
-        }
-        return true;
-    }
+        ggml_backend_buffer_clear(state_buf.get(), 0);
 
-    bool rebuild_graph(int32_t cell) {
-        const size_t nL = layer_ids.size();
-        const size_t max_nodes = nL * 24 + 128;
+        dev_cur_v.resize(nL);
+        dev_t0_v.resize(nL);
+        t0_sq.assign(nL, 0.0);
+        t0_norms.assign(nL, 1e-6);
+        prev_sq.assign(nL, 0.0);
+        const size_t layer_bytes = (size_t) n_embd_s * sizeof(float);
+        for (size_t i = 0; i < nL; ++i) {
+            dev_cur_v[i] = ggml_view_1d(state_ctx.get(), dev_cur_all, n_embd_s, i * layer_bytes);
+            dev_t0_v[i]  = ggml_view_1d(state_ctx.get(), dev_t0_all,  n_embd_s, i * layer_bytes);
+        }
+
+        // Build zero-intermediate batched dot-product graphs once
+        const size_t max_nodes = 64;
         ggml_init_params gp = {
-            /*mem_size=*/   max_nodes * ggml_tensor_overhead() + ggml_graph_overhead_custom(max_nodes, false) + 65536,
+            /*mem_size=*/   max_nodes * ggml_tensor_overhead() + 2 * ggml_graph_overhead_custom(max_nodes, false) + 65536,
             /*mem_buffer=*/ nullptr,
             /*no_alloc=*/   true,
         };
-        graph_buf.reset();
         graph_ctx.reset(ggml_init(gp));
         if (!graph_ctx) {
             return false;
         }
         ggml_context * g = graph_ctx.get();
-        gf = ggml_new_graph_custom(g, max_nodes, false);
-
-        ggml_tensor * cat = nullptr;
-        std::vector<ggml_tensor *> copy_ops;
-        copy_ops.reserve(nL);
-
-        auto fast_sum = [&](ggml_tensor * v) -> ggml_tensor * {
-            // 2-stage parallel reduction: avoid 1-workgroup serial GGML_OP_SUM over 262K elements
-            if (n_embd_s >= 1024 && (n_embd_s % 512) == 0) {
-                ggml_tensor * v2d = ggml_reshape_2d(g, v, 512, n_embd_s / 512);
-                return ggml_sum(g, ggml_sum_rows(g, v2d));
-            }
-            return ggml_sum(g, v);
+        auto dot_per_layer = [&](ggml_tensor * a, ggml_tensor * b) -> ggml_tensor * {
+            // [block_k, 1, nL*n_blocks] x [block_k, 1, nL*n_blocks] -> [1, 1, nL*n_blocks] -> [n_blocks, nL] -> [1, nL]
+            ggml_tensor * mm = ggml_mul_mat(g, a, b);
+            ggml_tensor * r2 = ggml_reshape_2d(g, mm, n_blocks, (int64_t) nL);
+            return ggml_sum_rows(g, r2);
         };
 
-        for (size_t i = 0; i < nL; ++i) {
-            ggml_tensor * s_full = mr->s_l[(size_t) layer_ids[i]];
-            ggml_tensor * s_cur  = ggml_view_1d(g, s_full, n_embd_s, (size_t) cell * s_full->nb[1]);
-
-            ggml_tensor * s_sq   = fast_sum(ggml_sqr(g, s_cur));
-            ggml_tensor * d0_sq  = fast_sum(ggml_sqr(g, ggml_sub(g, s_cur, dev_t0[i])));
-            ggml_tensor * dot0   = fast_sum(ggml_mul(g, s_cur, dev_t0[i]));
-            ggml_tensor * dp_sq  = fast_sum(ggml_sqr(g, ggml_sub(g, s_cur, dev_prev[i])));
-
-            ggml_tensor * p01 = ggml_concat(g, s_sq,  d0_sq, 0);
-            ggml_tensor * p23 = ggml_concat(g, dot0,  dp_sq, 0);
-            ggml_tensor * p4  = ggml_concat(g, p01,   p23,   0);
-            cat = cat ? ggml_concat(g, cat, p4, 0) : p4;
-
-            copy_ops.push_back(ggml_cpy(g, s_cur, dev_prev[i]));
-        }
-
-        out_scalars = cat;
+        // Main per-token feature graph: 3 fused mul_mat dot products + 3 tiny sum_rows + 2 concats + 1 cpy (9 ops!)
+        gf = ggml_new_graph_custom(g, max_nodes, false);
+        ggml_tensor * s_sq = dot_per_layer(dev_cur_all, dev_cur_all);
+        ggml_tensor * dot0 = dot_per_layer(dev_cur_all, dev_t0_all);
+        ggml_tensor * dotp = dot_per_layer(dev_cur_all, dev_prev_all);
+        out_scalars        = ggml_concat(g, ggml_concat(g, s_sq, dot0, 0), dotp, 0); // [3, nL] -> linear i*3 + {0,1,2}
         ggml_set_output(out_scalars);
-        // Expand all scalar reductions FIRST, then copy s_cur -> dev_prev AFTER
         ggml_build_forward_expand(gf, out_scalars);
-        for (ggml_tensor * op : copy_ops) {
-            ggml_build_forward_expand(gf, op);
-        }
+        ggml_build_forward_expand(gf, ggml_cpy(g, dev_cur_all, dev_prev_all));
+
+        // Rare boundary t0 norm graph (2 ops total, runs only when boundary changes)
+        gf_t0     = ggml_new_graph_custom(g, 32, false);
+        out_t0_sq = dot_per_layer(dev_t0_all, dev_t0_all);
+        ggml_set_output(out_t0_sq);
+        ggml_build_forward_expand(gf_t0, out_t0_sq);
 
         graph_buf.reset(ggml_backend_alloc_ctx_tensors(g, backend));
         if (!graph_buf) {
             return false;
+        }
+        return true;
+    }
+
+    bool bind_cell(int32_t cell) {
+        const size_t nL = layer_ids.size();
+        ggml_init_params vp = {
+            /*mem_size=*/   (nL + 8) * ggml_tensor_overhead(),
+            /*mem_buffer=*/ nullptr,
+            /*no_alloc=*/   true,
+        };
+        cell_vctx.reset(ggml_init(vp));
+        if (!cell_vctx) {
+            return false;
+        }
+        live_s_src.resize(nL);
+        for (size_t i = 0; i < nL; ++i) {
+            ggml_tensor * s_full = mr->s_l[(size_t) layer_ids[i]];
+            live_s_src[i] = ggml_view_1d(cell_vctx.get(), s_full, n_embd_s, (size_t) cell * s_full->nb[1]);
         }
         built_cell = cell;
         return true;
@@ -1426,7 +1746,7 @@ struct recr_feat_gpu {
         has_prev = false;
     }
 
-    int32_t compute(llama_context * ctx, llama_seq_id seq_id, const llama_recr_snap * snap_t0, float * out_feat, int32_t max_feat) {
+    int32_t compute(llama_context * ctx, llama_seq_id seq_id, const llama_recr_snap * snap_t0, int32_t t0_uid, float * out_feat, int32_t max_feat) {
         if (!backend || !mr) {
             return 0;
         }
@@ -1436,53 +1756,73 @@ struct recr_feat_gpu {
             return 0;
         }
         if (cell != built_cell) {
-            if (!rebuild_graph(cell)) {
+            if (!bind_cell(cell)) {
                 return 0;
             }
         }
         const size_t nL = layer_ids.size();
-        if (snap_t0 != last_t0) {
+
+        // 1. Copy all live recurrent matrices -> contiguous dev_cur_all in ONE batched GPU->GPU call
+        ggml_backend_tensor_copy_n(live_s_src.data(), dev_cur_v.data(), nL);
+
+        // 2. Update dev_t0_all & t0_sq ONLY when boundary checkpoint changes
+        if (snap_t0 != last_t0 || t0_uid != last_t0_uid) {
             last_t0 = snap_t0;
+            last_t0_uid = t0_uid;
             if (snap_t0 && snap_t0->layers.size() == nL) {
-                for (size_t i = 0; i < nL; ++i) {
-                    const auto & v = snap_t0->layers[i].s_f32;
-                    if ((int64_t) v.size() == n_embd_s) {
-                        ggml_backend_tensor_set(dev_t0[i], v.data(), 0, v.size() * sizeof(float));
-                        double sq = 0.0;
-                        for (float x : v) {
-                            sq += (double) x * (double) x;
+                if (snap_t0->on_gpu && snap_t0->dev_s.size() == nL) {
+                    std::vector<const ggml_tensor *> s_srcs(nL);
+                    for (size_t i = 0; i < nL; ++i) {
+                        s_srcs[i] = snap_t0->dev_s[i];
+                    }
+                    ggml_backend_tensor_copy_n(s_srcs.data(), dev_t0_v.data(), nL);
+                } else {
+                    for (size_t i = 0; i < nL; ++i) {
+                        const auto & v = snap_t0->layers[i].s_f32;
+                        if ((int64_t) v.size() == n_embd_s) {
+                            ggml_backend_tensor_set(dev_t0_v[i], v.data(), 0, v.size() * sizeof(float));
                         }
-                        t0_norms[i] = std::max(1e-6, std::sqrt(sq));
+                    }
+                }
+                if (ggml_backend_graph_compute(backend, gf_t0) == GGML_STATUS_SUCCESS) {
+                    std::vector<float> tmp(nL, 0.0f);
+                    ggml_backend_tensor_get(out_t0_sq, tmp.data(), 0, nL * sizeof(float));
+                    for (size_t i = 0; i < nL; ++i) {
+                        t0_sq[i]    = std::max(0.0, (double) tmp[i]);
+                        t0_norms[i] = std::max(1e-6, std::sqrt(t0_sq[i]));
                     }
                 }
             }
         }
 
+        // 3. Execute 9-op zero-intermediate dot-product graph + copy dev_cur_all -> dev_prev_all
         if (ggml_backend_graph_compute(backend, gf) != GGML_STATUS_SUCCESS) {
             return 0;
         }
-        std::vector<float> sc(nL * 4, 0.0f);
+        std::vector<float> sc(nL * 3, 0.0f);
         ggml_backend_tensor_get(out_scalars, sc.data(), 0, sc.size() * sizeof(float));
 
         const bool have_t0 = (snap_t0 != nullptr && snap_t0->layers.size() == nL);
         int32_t written = 0;
         for (size_t i = 0; i < nL && written + 4 <= max_feat; ++i) {
-            const double s_sq  = std::max(0.0, (double) sc[i * 4 + 0]);
-            const double d0_sq = std::max(0.0, (double) sc[i * 4 + 1]);
-            const double dot0  = (double) sc[i * 4 + 2];
-            const double dp_sq = std::max(0.0, (double) sc[i * 4 + 3]);
+            const double s_sq  = std::max(0.0, (double) sc[i * 3 + 0]);
+            const double dot0  = (double) sc[i * 3 + 1];
+            const double dotp  = (double) sc[i * 3 + 2];
 
-            const double s_norm = std::max(1e-6, std::sqrt(s_sq));
+            const double s_norm  = std::max(1e-6, std::sqrt(s_sq));
             const float log_norm = (float) std::log1p(s_norm);
             float drift = 0.0f;
             float rot   = 0.0f;
             if (have_t0) {
+                const double d0_sq   = std::max(0.0, s_sq + t0_sq[i] - 2.0 * dot0);
                 const double s0_norm = t0_norms[i];
                 drift = (float) (std::sqrt(d0_sq) / s0_norm);
                 const double cos_v = std::clamp(dot0 / (s_norm * s0_norm), -1.0, 1.0);
                 rot = (float) (1.0 - cos_v);
             }
-            const float shock = has_prev ? (float) (std::sqrt(dp_sq) / s_norm) : 0.0f;
+            const double dp_sq = has_prev ? std::max(0.0, s_sq + prev_sq[i] - 2.0 * dotp) : 0.0;
+            const float shock  = has_prev ? (float) (std::sqrt(dp_sq) / s_norm) : 0.0f;
+            prev_sq[i] = s_sq;
 
             out_feat[written++] = log_norm;
             out_feat[written++] = drift;
@@ -1646,7 +1986,7 @@ llama_pantheon_gen_result llama_pantheon_generate(
             res.finish_reason = "decode_error";
             return res;
         }
-        snap_before_last.reset(llama_recr_snap_capture(ctx, 0));
+        snap_before_last.reset(recr_snap_capture_gpu(ctx, 0));
         abs_len_0 = prompt_len - 1;
         if (decode_one(ctx, prompt_tokens.back(), abs_len_0) != 0) {
             llama_sampler_free(smpl);
@@ -1661,7 +2001,7 @@ llama_pantheon_gen_result llama_pantheon_generate(
             return res;
         }
         if (use_pantheon) {
-            snap_before_last.reset(llama_recr_snap_capture(ctx, 0));
+            snap_before_last.reset(recr_snap_capture_gpu(ctx, 0));
         }
         abs_len_0 = prompt_len;
         cur_pos   = prompt_len;
@@ -1758,6 +2098,13 @@ llama_pantheon_gen_result llama_pantheon_generate(
 
     res.finish_reason = "length";
 
+    const bool pan_prof = (std::getenv("LLAMA_LOOP_PROFILE") != nullptr && std::atoi(std::getenv("LLAMA_LOOP_PROFILE")) != 0);
+    int64_t pt_decode = 0, pt_logit = 0, pt_gdn = 0, pt_step = 0, pt_snap = 0, pt_samp = 0;
+    auto pnow = [&]() -> int64_t { return pan_prof ? ggml_time_us() : 0; };
+
+    std::vector<recr_snap_guard> free_gpu_snaps;
+    const int32_t eff_max_cp = use_gpu_feat ? std::min(cfg.max_checkpoints, 8) : cfg.max_checkpoints;
+
     // 3. Autoregressive closed-loop generation
     while (res.total_fwd_steps < cfg.max_new && (int32_t) gen_ids.size() < cfg.max_new) {
         // Dynamic rewind-/veto-triggered temperature schedule (defaults to cfg.temp when OFF)
@@ -1817,7 +2164,24 @@ llama_pantheon_gen_result llama_pantheon_generate(
             }
         }
 
-        const llama_token nxt = llama_sampler_sample(smpl, ctx, -1);
+        const int64_t ts0 = pnow();
+        const bool direct_greedy = (active_temp <= 0.0f && cfg.presence_penalty <= 0.0f);
+        llama_token nxt = LLAMA_TOKEN_NULL;
+        if (direct_greedy) {
+            const float * lg = llama_get_logits_ith(ctx, -1);
+            int32_t best_i = 0;
+            float   best_v = lg[0];
+            for (int32_t i = 1; i < n_vocab; ++i) {
+                if (lg[i] > best_v) {
+                    best_v = lg[i];
+                    best_i = i;
+                }
+            }
+            nxt = (llama_token) best_i;
+        } else {
+            nxt = llama_sampler_sample(smpl, ctx, -1);
+        }
+        if (pan_prof) pt_samp += pnow() - ts0;
 
         // Two-way Delphi veto: reject premature </think> when Delphi says thinking isn't done yet
         if (use_pantheon && pantheon->has_delphi() && in_think &&
@@ -1867,7 +2231,9 @@ llama_pantheon_gen_result llama_pantheon_generate(
             continue;
         }
 
-        llama_sampler_accept(smpl, nxt);
+        if (!direct_greedy) {
+            llama_sampler_accept(smpl, nxt);
+        }
 
         if (llama_vocab_is_eog(vocab, nxt)) {
             res.finish_reason = "stop";
@@ -1886,6 +2252,8 @@ llama_pantheon_gen_result llama_pantheon_generate(
 
         if (think_end_id != LLAMA_TOKEN_NULL && nxt == think_end_id) {
             in_think = false;
+            crystal_active = false;
+            close_think_armed = false;
             res.closed_think = true;
             res.close_delphi_prob = last_delphi_prob;
             if (cfg.on_think_changed) {
@@ -1893,15 +2261,28 @@ llama_pantheon_gen_result llama_pantheon_generate(
             }
         }
 
-        const char * b_reason = use_pantheon ? llama_pantheon::classify_boundary(prev_tail, piece) : nullptr;
+        const char * b_reason = (use_pantheon && in_think) ? llama_pantheon::classify_boundary(prev_tail, piece) : nullptr;
         recr_snap_guard snap_before_nxt;
-        if (use_pantheon && b_reason != nullptr && !crystal_active && stack_can_push((int32_t) gen_ids.size())) {
-            snap_before_nxt.reset(llama_recr_snap_capture(ctx, 0));
+        if (use_pantheon && in_think && b_reason != nullptr && !crystal_active && stack_can_push((int32_t) gen_ids.size())) {
+            const int64_t tsn = pnow();
+            llama_recr_snap * reuse_s = nullptr;
+            if (!free_gpu_snaps.empty()) {
+                reuse_s = free_gpu_snaps.back().ptr;
+                free_gpu_snaps.back().ptr = nullptr;
+                free_gpu_snaps.pop_back();
+            }
+            snap_before_nxt.reset(use_gpu_feat ? recr_snap_capture_gpu(ctx, 0, reuse_s) : llama_recr_snap_capture(ctx, 0));
+            if (pan_prof) pt_snap += pnow() - tsn;
         }
 
+        const int64_t td0 = pnow();
         if (decode_one(ctx, nxt, cur_pos) != 0) {
             res.finish_reason = "decode_error";
             break;
+        }
+        if (pan_prof) {
+            ctx->synchronize();
+            pt_decode += pnow() - td0;
         }
         cur_pos += 1;
         res.total_fwd_steps += 1;
@@ -1909,7 +2290,19 @@ llama_pantheon_gen_result llama_pantheon_generate(
             res.peak_kv = (int32_t) cur_pos;
         }
 
-        if (cfg.on_step_telemetry) {
+        if (cfg.on_step_telemetry_full) {
+            int32_t passes = 1;
+            bool    skipped = false;
+            float   hp = 0.0f;
+            float   sn = 0.0f;
+            cfg.on_step_telemetry_full(passes, skipped, hp, sn);
+            res.sum_passes += passes;
+            if (skipped) {
+                res.n_t1_skips += 1;
+            }
+            cur_sc.halt_prob = hp;
+            cur_sc.step_norm = sn;
+        } else if (cfg.on_step_telemetry) {
             int32_t passes = 1;
             bool    skipped = false;
             cfg.on_step_telemetry(passes, skipped);
@@ -1921,12 +2314,14 @@ llama_pantheon_gen_result llama_pantheon_generate(
             res.sum_passes += 1;
         }
 
-        if (!use_pantheon) {
+        if (!use_pantheon || !in_think) {
             continue;
         }
 
+        const int64_t tl0 = pnow();
         const float * h_t = llama_get_embeddings_layer_inp(ctx, (uint32_t) (pantheon->monitor_layer() + 1));
         compute_logit_scalars(llama_get_logits_ith(ctx, -1), n_vocab, cur_sc);
+        if (pan_prof) pt_logit += pnow() - tl0;
 
         if (snap_before_nxt.ptr != nullptr && !crystal_active) {
             boundary_cp cp;
@@ -1938,7 +2333,10 @@ llama_pantheon_gen_result llama_pantheon_generate(
             cp.snap          = std::move(snap_before_nxt);
             cp.hidden_anchor.assign(h_t, h_t + n_embd);
             stack.push_back(std::move(cp));
-            if ((int32_t) stack.size() > cfg.max_checkpoints) {
+            if ((int32_t) stack.size() > eff_max_cp) {
+                if (stack[1].snap.ptr && stack[1].snap.ptr->on_gpu) {
+                    free_gpu_snaps.push_back(std::move(stack[1].snap));
+                }
                 stack.erase(stack.begin() + 1); // preserve cp0 prompt boundary
             }
         }
@@ -1948,8 +2346,9 @@ llama_pantheon_gen_result llama_pantheon_generate(
 
         const float * gdn_ptr = nullptr;
         if (!gdn_feat.empty()) {
+            const int64_t tg0 = pnow();
             if (use_gpu_feat) {
-                gpu_feat.compute(ctx, 0, latest_cp.snap.ptr, gdn_feat.data(), (int32_t) gdn_feat.size());
+                gpu_feat.compute(ctx, 0, latest_cp.snap.ptr, latest_cp.unit_id, gdn_feat.data(), (int32_t) gdn_feat.size());
             } else {
                 llama_recr_snap * ps = prev_recr_state.ptr;
                 llama_recr_state_features(ctx, 0, latest_cp.snap.ptr, &ps, gdn_feat.data(), (int32_t) gdn_feat.size());
@@ -1957,6 +2356,7 @@ llama_pantheon_gen_result llama_pantheon_generate(
                     prev_recr_state.ptr = ps;
                 }
             }
+            if (pan_prof) pt_gdn += pnow() - tg0;
             gdn_ptr = gdn_feat.data();
         }
 
@@ -1964,7 +2364,9 @@ llama_pantheon_gen_result llama_pantheon_generate(
             cooldown -= 1;
         }
 
+        const int64_t tp0 = pnow();
         const auto ev = pantheon->step(sess, h_t, latest_cp.hidden_anchor.data(), gdn_ptr, cur_sc, in_think);
+        if (pan_prof) pt_step += pnow() - tp0;
         if (ev.delphi_prob >= 0.0f) {
             last_delphi_prob = ev.delphi_prob;
         }
@@ -2116,5 +2518,18 @@ llama_pantheon_gen_result llama_pantheon_generate(
     }
     const auto t_end = std::chrono::steady_clock::now();
     res.elapsed_ms = std::chrono::duration<double, std::milli>(t_end - t_start).count();
+    if (pan_prof && res.total_fwd_steps > 0) {
+        const double nf = (double) res.total_fwd_steps;
+        std::fprintf(stderr,
+            "LLAMA_PANTHEON_PROFILE (fwd=%d, total=%.2fms/tok): "
+            "decode=%.3fms gdn_feat=%.3fms pan_step=%.3fms logit_sc=%.3fms cp_snap=%.3fms sample=%.3fms\n",
+            res.total_fwd_steps, res.elapsed_ms / nf,
+            pt_decode / (1000.0 * nf),
+            pt_gdn    / (1000.0 * nf),
+            pt_step   / (1000.0 * nf),
+            pt_logit  / (1000.0 * nf),
+            pt_snap   / (1000.0 * nf),
+            pt_samp   / (1000.0 * nf));
+    }
     return res;
 }

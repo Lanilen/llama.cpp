@@ -43,11 +43,21 @@ void rmsnorm_vec(const float * x, const float * w, int32_t d, float * out, float
 }
 
 // W is row-major [out_dim, in_dim]
-void linear_vec(const float * x, const float * W, const float * b, int32_t in_dim, int32_t out_dim, float * out) {
+void linear_vec(const float * __restrict__ x, const float * __restrict__ W, const float * __restrict__ b, int32_t in_dim, int32_t out_dim, float * __restrict__ out) {
     for (int32_t o = 0; o < out_dim; ++o) {
-        const float * wrow = W + (size_t) o * (size_t) in_dim;
-        float acc = b ? b[o] : 0.0f;
-        for (int32_t i = 0; i < in_dim; ++i) {
+        const float * __restrict__ wrow = W + (size_t) o * (size_t) in_dim;
+        float a0 = b ? b[o] : 0.0f;
+        float a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+        int32_t i = 0;
+        const int32_t n4 = in_dim & ~3;
+        for (; i < n4; i += 4) {
+            a0 += wrow[i + 0] * x[i + 0];
+            a1 += wrow[i + 1] * x[i + 1];
+            a2 += wrow[i + 2] * x[i + 2];
+            a3 += wrow[i + 3] * x[i + 3];
+        }
+        float acc = (a0 + a1) + (a2 + a3);
+        for (; i < in_dim; ++i) {
             acc += wrow[i] * x[i];
         }
         out[o] = acc;
@@ -400,7 +410,8 @@ float llama_loop::eval_skip_gate(const float * m0, const float * anchor) const {
         return 0.0f;
     }
     const int32_t d = m.d_model;
-    std::vector<float> dm((size_t) d);
+    thread_local std::vector<float> dm, feat, h;
+    dm.resize((size_t) d);
     double m_sq = 0.0, a_sq = 0.0, d_sq = 0.0, dot = 0.0;
     for (int32_t i = 0; i < d; ++i) {
         const double mv = m0[i];
@@ -418,14 +429,14 @@ float llama_loop::eval_skip_gate(const float * m0, const float * anchor) const {
     const double cos_v     = dot / (m_norm * a_norm);
     const double rms_m     = std::sqrt(m_sq / (double) d + 1e-6);
 
-    std::vector<float> feat((size_t) (2 * d + 3));
+    feat.resize((size_t) (2 * d + 3));
     rmsnorm_vec(m0,        m.s_norm_m.data(), d, feat.data());
     rmsnorm_vec(dm.data(), m.s_norm_d.data(), d, feat.data() + d);
     feat[(size_t) (2 * d + 0)] = (float) std::log(rel_shift + 1e-4);
     feat[(size_t) (2 * d + 1)] = (float) cos_v;
     feat[(size_t) (2 * d + 2)] = (float) std::log(rms_m + 1e-4);
 
-    std::vector<float> h((size_t) m.skip_hidden);
+    h.resize((size_t) m.skip_hidden);
     linear_vec(feat.data(), m.s_fc1_w.data(), m.s_fc1_b.data(), 2 * d + 3, m.skip_hidden, h.data());
     for (int32_t i = 0; i < m.skip_hidden; ++i) {
         h[(size_t) i] = fast_silu(h[(size_t) i]);
@@ -439,7 +450,8 @@ llama_loop_halt_out llama_loop::eval_halt_head(const float * m_p, const float * 
     const auto & m = *pimpl;
     llama_loop_halt_out out;
     const int32_t d = m.d_model;
-    std::vector<float> dm((size_t) d);
+    thread_local std::vector<float> dm, feat, h;
+    dm.resize((size_t) d);
     double mp_sq = 0.0, d_sq = 0.0;
     for (int32_t i = 0; i < d; ++i) {
         const double mv = m_p[i];
@@ -454,12 +466,12 @@ llama_loop_halt_out llama_loop::eval_halt_head(const float * m_p, const float * 
         return out;
     }
     const int32_t slot = std::clamp(pi, 0, m.slots - 1);
-    std::vector<float> feat((size_t) (2 * d + 1));
+    feat.resize((size_t) (2 * d + 1));
     rmsnorm_vec(m_p,       m.h_norm_m.data(), d, feat.data());
     rmsnorm_vec(dm.data(), m.h_norm_d.data(), d, feat.data() + d);
     feat[(size_t) (2 * d)] = (float) std::log(sn + 1e-4);
 
-    std::vector<float> h((size_t) m.halt_hidden);
+    h.resize((size_t) m.halt_hidden);
     linear_vec(feat.data(), m.h_fc1_w.data(), m.h_fc1_b.data(), 2 * d + 1, m.halt_hidden, h.data());
     for (int32_t i = 0; i < m.halt_hidden; ++i) {
         h[(size_t) i] = fast_silu(h[(size_t) i]);
@@ -608,17 +620,22 @@ bool llama_loop::attach_model(const llama_model * model, ggml_backend_t backend)
 
     struct upload_job {
         ggml_tensor * dst;
-        std::vector<float> data;
+        std::vector<float> data_f32;
+        std::vector<ggml_fp16_t> data_f16;
     };
     std::vector<upload_job> jobs;
     auto make_1d = [&](const std::vector<float> & v) -> ggml_tensor * {
         ggml_tensor * t = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, (int64_t) v.size());
-        jobs.push_back({ t, v });
+        jobs.push_back({ t, v, {} });
         return t;
     };
     auto make_2d = [&](int64_t ne0, int64_t ne1, const std::vector<float> & v) -> ggml_tensor * {
-        ggml_tensor * t = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, ne0, ne1);
-        jobs.push_back({ t, v });
+        ggml_tensor * t = ggml_new_tensor_2d(ctx, GGML_TYPE_F16, ne0, ne1);
+        std::vector<ggml_fp16_t> v16(v.size());
+        for (size_t i = 0; i < v.size(); ++i) {
+            v16[i] = ggml_fp32_to_fp16(v[i]);
+        }
+        jobs.push_back({ t, {}, std::move(v16) });
         return t;
     };
 
@@ -789,7 +806,11 @@ bool llama_loop::attach_model(const llama_model * model, ggml_backend_t backend)
         return false;
     }
     for (const auto & j : jobs) {
-        ggml_backend_tensor_set(j.dst, j.data.data(), 0, j.data.size() * sizeof(float));
+        if (!j.data_f16.empty()) {
+            ggml_backend_tensor_set(j.dst, j.data_f16.data(), 0, j.data_f16.size() * sizeof(ggml_fp16_t));
+        } else {
+            ggml_backend_tensor_set(j.dst, j.data_f32.data(), 0, j.data_f32.size() * sizeof(float));
+        }
     }
     return true;
 }

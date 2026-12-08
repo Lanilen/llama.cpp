@@ -828,6 +828,8 @@ extern "C" {
     // Telemetry from the most recent single-token recurrent-loop decode step.
     LLAMA_API int32_t llama_loop_last_passes(const struct llama_context * ctx);
     LLAMA_API bool    llama_loop_last_skipped(const struct llama_context * ctx);
+    LLAMA_API float   llama_loop_last_halt_prob(const struct llama_context * ctx);
+    LLAMA_API float   llama_loop_last_step_norm(const struct llama_context * ctx);
 
     //
     // Memory
