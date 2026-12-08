@@ -38,9 +38,10 @@ static std::vector<llama_token> tokenize_prompt(const llama_vocab * vocab, const
 }
 
 static llama_pantheon_rw_temp_mode parse_rw_temp_mode(const std::string & s) {
-    if (s == "window") return LLAMA_PANTHEON_RW_TEMP_WINDOW;
-    if (s == "step")   return LLAMA_PANTHEON_RW_TEMP_STEP;
-    if (s == "burst")  return LLAMA_PANTHEON_RW_TEMP_BURST;
+    if (s == "window")   return LLAMA_PANTHEON_RW_TEMP_WINDOW;
+    if (s == "step")     return LLAMA_PANTHEON_RW_TEMP_STEP;
+    if (s == "burst")    return LLAMA_PANTHEON_RW_TEMP_BURST;
+    if (s == "pantheon") return LLAMA_PANTHEON_RW_TEMP_PANTHEON;
     return LLAMA_PANTHEON_RW_TEMP_OFF;
 }
 
@@ -53,6 +54,7 @@ int main(int argc, char ** argv) {
     int32_t     rw_temp_window   = 1024;
     int32_t     rw_temp_min_rw   = 3;
     float       rw_temp_burst_fr     = 0.25f;
+    float       norw_think_temp      = -1.0f;
     bool        rw_temp_cool_think   = false;
     float       delphi_veto_thr      = -1.0f;
     int32_t     delphi_veto_max      = 2;
@@ -79,6 +81,8 @@ int main(int argc, char ** argv) {
             rw_temp_min_rw = std::atoi(argv[++i]);
         } else if (std::strcmp(argv[i], "--rw-temp-burst-frac") == 0 && i + 1 < argc) {
             rw_temp_burst_fr = (float) std::atof(argv[++i]);
+        } else if (std::strcmp(argv[i], "--norw-think-temp") == 0 && i + 1 < argc) {
+            norw_think_temp = (float) std::atof(argv[++i]);
         } else if (std::strcmp(argv[i], "--rw-temp-cool-after-think") == 0) {
             rw_temp_cool_think = true;
         } else if (std::strcmp(argv[i], "--delphi-veto-thr") == 0 && i + 1 < argc) {
@@ -188,6 +192,7 @@ int main(int argc, char ** argv) {
         gcfg.rw_temp_window           = rw_temp_window;
         gcfg.rw_temp_min_rw           = rw_temp_min_rw;
         gcfg.rw_temp_burst_frac       = rw_temp_burst_fr;
+        gcfg.norw_think_temp          = norw_think_temp;
         gcfg.rw_temp_cool_after_think = rw_temp_cool_think;
         gcfg.delphi_veto_thr          = delphi_veto_thr;
         gcfg.delphi_veto_max          = delphi_veto_max;
