@@ -129,10 +129,11 @@ private:
 // End-to-end closed-loop generation driver (exact parity with Python `pantheon.engine`).
 // Works both with `pantheon != nullptr` (Pantheon + Delphi) and `pantheon == nullptr` (apples-to-apples baseline).
 enum llama_pantheon_rw_temp_mode {
-    LLAMA_PANTHEON_RW_TEMP_OFF    = 0,
-    LLAMA_PANTHEON_RW_TEMP_WINDOW = 1, // bump temp when >= rw_temp_min_rw rewinds occur within rw_temp_window fwd steps
-    LLAMA_PANTHEON_RW_TEMP_STEP   = 2, // escalate per rewind: 0.1 -> 0.2 -> rw_temp_val (0.4 cap)
-    LLAMA_PANTHEON_RW_TEMP_BURST  = 3, // bump temp for clamp(round(rw_temp_burst_frac * rw_len), 16, 128) tokens after each rewind
+    LLAMA_PANTHEON_RW_TEMP_OFF      = 0,
+    LLAMA_PANTHEON_RW_TEMP_WINDOW   = 1, // bump temp when >= rw_temp_min_rw rewinds occur within rw_temp_window fwd steps
+    LLAMA_PANTHEON_RW_TEMP_STEP     = 2, // escalate per rewind: 0.1 -> 0.2 -> rw_temp_val (0.4 cap)
+    LLAMA_PANTHEON_RW_TEMP_BURST    = 3, // bump temp for clamp(round(rw_temp_burst_frac * rw_len), 16, 128) tokens after each rewind
+    LLAMA_PANTHEON_RW_TEMP_PANTHEON = 4, // domain-linked think-only heat: eff_max_rewinds==0 -> baseline heat, else 0.25/0.50/1.00*rw_temp_val stepwise; cools to cfg.temp after </think>
 };
 
 struct llama_pantheon_gen_config {
@@ -149,6 +150,7 @@ struct llama_pantheon_gen_config {
     int32_t                     rw_temp_window           = 1024;
     int32_t                     rw_temp_min_rw           = 3;
     float                       rw_temp_burst_frac       = 0.25f;
+    float                       norw_think_temp          = -1.0f; // <0 defaults to rw_temp_val for eff_max_rewinds==0 domains in PANTHEON mode
     bool                        rw_temp_cool_after_think = false;
     float                       delphi_veto_thr          = -1.0f;
     int32_t                     delphi_veto_max          = 2;
