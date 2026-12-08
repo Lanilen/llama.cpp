@@ -161,6 +161,7 @@ struct llama_pantheon_gen_config {
     std::string                 delphi_veto_text         = "\nDelphi demands I double-check my thinking.\n";
     bool                        code_struct_boundaries   = false; // Code-Aware Structural BoundaryStack v2 (zero mid-code checkpoints, atomic code blocks)
     bool                        code_splice              = false; // Deferred Code-Block Splice: arm on post-code detection, replace v1 with v2 if revised block follows
+    bool                        code_splice_only         = false; // Suppress all pre-code rewinds on code domains (only allow deferred code_splice once a code block exists)
     bool                        code_strict_guard        = false; // Ignore benign "Wait, but how/what..." design questions and protect cp0 prompt from depth=2 wipes
     int32_t                     code_max_rewinds         = -1;    // >=0 overrides eff_max_rewinds==0 (artemis/hephaestus)
     float                       code_rewind_alpha        = -1.0f; // >=0 overrides GDN rewind alpha across code blocks (e.g. 1.0 = pure snap restore)
