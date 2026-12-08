@@ -1933,7 +1933,7 @@ llama_pantheon_gen_result llama_pantheon_generate(
             return true;
         }
         const int32_t gap = gen_idx - stack.back().gen_idx;
-        if (cfg.code_struct_boundaries && (kind == CP_CODE_EXIT || kind == CP_PROSE_PARA)) {
+        if (cfg.code_struct_boundaries && kind == CP_CODE_EXIT) {
             return gap >= 4;
         }
         return gap >= min_unit_tokens;
