@@ -53,8 +53,10 @@ int main(int argc, char ** argv) {
     float       rw_temp_val      = 0.4f;
     int32_t     rw_temp_window   = 1024;
     int32_t     rw_temp_min_rw   = 3;
-    float       rw_temp_burst_fr     = 0.25f;
-    float       norw_think_temp      = -1.0f;
+    float       rw_temp_burst_fr       = 0.25f;
+    float       rw_temp_cooloff_mult   = 0.0f;
+    int32_t     rw_temp_step_offset    = 0;
+    float       norw_think_temp        = -1.0f;
     bool        rw_temp_cool_think   = false;
     float       delphi_veto_thr      = -1.0f;
     int32_t     delphi_veto_max      = 2;
@@ -84,6 +86,10 @@ int main(int argc, char ** argv) {
             rw_temp_min_rw = std::atoi(argv[++i]);
         } else if (std::strcmp(argv[i], "--rw-temp-burst-frac") == 0 && i + 1 < argc) {
             rw_temp_burst_fr = (float) std::atof(argv[++i]);
+        } else if (std::strcmp(argv[i], "--rw-temp-cooloff-mult") == 0 && i + 1 < argc) {
+            rw_temp_cooloff_mult = (float) std::atof(argv[++i]);
+        } else if (std::strcmp(argv[i], "--rw-temp-step-offset") == 0 && i + 1 < argc) {
+            rw_temp_step_offset = std::atoi(argv[++i]);
         } else if (std::strcmp(argv[i], "--norw-think-temp") == 0 && i + 1 < argc) {
             norw_think_temp = (float) std::atof(argv[++i]);
         } else if (std::strcmp(argv[i], "--rw-temp-cool-after-think") == 0) {
@@ -201,6 +207,8 @@ int main(int argc, char ** argv) {
         gcfg.rw_temp_window           = rw_temp_window;
         gcfg.rw_temp_min_rw           = rw_temp_min_rw;
         gcfg.rw_temp_burst_frac       = rw_temp_burst_fr;
+        gcfg.rw_temp_cooloff_mult     = rw_temp_cooloff_mult;
+        gcfg.rw_temp_step_offset      = rw_temp_step_offset;
         gcfg.norw_think_temp          = norw_think_temp;
         gcfg.rw_temp_cool_after_think = rw_temp_cool_think;
         gcfg.delphi_veto_thr          = delphi_veto_thr;
