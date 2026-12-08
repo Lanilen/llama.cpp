@@ -2359,6 +2359,8 @@ llama_pantheon_gen_result llama_pantheon_generate(
     std::unordered_set<std::string>      pruned_fingerprints;
     std::vector<int32_t>                 rw_fwd_steps;
     int32_t                              burst_remaining  = 0;
+    int32_t                              max_rw_len       = 0;
+    int32_t                              last_rw_gen_idx  = -1;
     float                                last_delphi_prob = -1.0f;
     const bool                           dyn_temp_enabled = use_pantheon &&
         (cfg.rw_temp_mode != LLAMA_PANTHEON_RW_TEMP_OFF || cfg.delphi_veto_temp_bump > 0.0f);
@@ -2392,11 +2394,12 @@ llama_pantheon_gen_result llama_pantheon_generate(
                     want_temp = std::max(cfg.temp, cfg.rw_temp_val);
                 }
             } else if (cfg.rw_temp_mode == LLAMA_PANTHEON_RW_TEMP_STEP) {
-                if (res.n_rewinds == 1) {
+                const int32_t eff_rw = res.n_rewinds - cfg.rw_temp_step_offset;
+                if (eff_rw == 1) {
                     want_temp = std::max(cfg.temp, std::min(0.1f, cfg.rw_temp_val));
-                } else if (res.n_rewinds == 2) {
+                } else if (eff_rw == 2) {
                     want_temp = std::max(cfg.temp, std::min(0.2f, cfg.rw_temp_val));
-                } else if (res.n_rewinds >= 3) {
+                } else if (eff_rw >= 3) {
                     want_temp = std::max(cfg.temp, cfg.rw_temp_val);
                 }
             } else if (cfg.rw_temp_mode == LLAMA_PANTHEON_RW_TEMP_BURST) {
@@ -2406,16 +2409,23 @@ llama_pantheon_gen_result llama_pantheon_generate(
                 }
             } else if (cfg.rw_temp_mode == LLAMA_PANTHEON_RW_TEMP_PANTHEON) {
                 if (in_think) {
+                    const int32_t eff_rw = res.n_rewinds - cfg.rw_temp_step_offset;
                     if (eff_max_rewinds == 0) {
                         const float base_t = (cfg.norw_think_temp >= 0.0f) ? cfg.norw_think_temp : cfg.rw_temp_val;
                         want_temp = std::max(cfg.temp, base_t);
-                    } else if (res.n_rewinds == 1) {
+                    } else if (eff_rw == 1) {
                         want_temp = std::max(cfg.temp, 0.25f * cfg.rw_temp_val);
-                    } else if (res.n_rewinds == 2) {
+                    } else if (eff_rw == 2) {
                         want_temp = std::max(cfg.temp, 0.50f * cfg.rw_temp_val);
-                    } else if (res.n_rewinds >= 3) {
+                    } else if (eff_rw >= 3) {
                         want_temp = std::max(cfg.temp, cfg.rw_temp_val);
                     }
+                }
+            }
+            if (cfg.rw_temp_cooloff_mult > 0.0f && last_rw_gen_idx >= 0 && max_rw_len > 0) {
+                const int32_t cooloff_tok = std::max<int32_t>(32, (int32_t) std::lround(cfg.rw_temp_cooloff_mult * (float) max_rw_len));
+                if (((int32_t) gen_ids.size() - last_rw_gen_idx) >= cooloff_tok) {
+                    want_temp = cfg.temp;
                 }
             }
             if (res.n_delphi_vetoes > 0 && cfg.delphi_veto_temp_bump > 0.0f) {
@@ -2792,6 +2802,8 @@ llama_pantheon_gen_result llama_pantheon_generate(
                         res.n_rewinds += 1;
                         res.rewind_kinds.push_back(cp_kind_name(t_kind));
                         rw_fwd_steps.push_back(res.total_fwd_steps);
+                        max_rw_len      = std::max(max_rw_len, rw_len);
+                        last_rw_gen_idx = t_gen_idx;
                         if (cfg.rw_temp_mode == LLAMA_PANTHEON_RW_TEMP_BURST) {
                             burst_remaining = std::clamp(
                                 (int32_t) std::lround(cfg.rw_temp_burst_frac * (float) rw_len),

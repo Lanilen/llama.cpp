@@ -150,6 +150,8 @@ struct llama_pantheon_gen_config {
     int32_t                     rw_temp_window           = 1024;
     int32_t                     rw_temp_min_rw           = 3;
     float                       rw_temp_burst_frac       = 0.25f;
+    float                       rw_temp_cooloff_mult     = 0.0f;  // >0: cool back to cfg.temp after mult * max_rw_len emitted tokens since last rewind
+    int32_t                     rw_temp_step_offset      = 0;     // shift step ladder (e.g. 1 => rw=1 stays 0.0, rw=2->0.1, rw=3->0.2, rw>=4->0.4)
     float                       norw_think_temp          = -1.0f; // <0 defaults to rw_temp_val for eff_max_rewinds==0 domains in PANTHEON mode
     bool                        rw_temp_cool_after_think = false;
     float                       delphi_veto_thr          = -1.0f;
