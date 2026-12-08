@@ -64,6 +64,8 @@ int main(int argc, char ** argv) {
     float       delphi_veto_temp       = 0.0f;
     std::string delphi_veto_text       = "\nDelphi demands I double-check my thinking.\n";
     bool        code_struct_boundaries = false;
+    bool        code_splice            = false;
+    bool        code_strict_guard      = false;
     int32_t     code_max_rewinds       = -1;
     float       code_rewind_alpha      = -1.0f;
 
@@ -106,6 +108,10 @@ int main(int argc, char ** argv) {
             delphi_veto_text = argv[++i];
         } else if (std::strcmp(argv[i], "--code-struct-boundaries") == 0) {
             code_struct_boundaries = true;
+        } else if (std::strcmp(argv[i], "--code-splice") == 0) {
+            code_splice = true;
+        } else if (std::strcmp(argv[i], "--code-strict-guard") == 0) {
+            code_strict_guard = true;
         } else if (std::strcmp(argv[i], "--code-max-rewinds") == 0 && i + 1 < argc) {
             code_max_rewinds = std::atoi(argv[++i]);
         } else if (std::strcmp(argv[i], "--code-rewind-alpha") == 0 && i + 1 < argc) {
@@ -217,6 +223,8 @@ int main(int argc, char ** argv) {
         gcfg.delphi_veto_temp_bump    = delphi_veto_temp;
         gcfg.delphi_veto_text         = delphi_veto_text;
         gcfg.code_struct_boundaries   = code_struct_boundaries;
+        gcfg.code_splice              = code_splice;
+        gcfg.code_strict_guard        = code_strict_guard;
         gcfg.code_max_rewinds         = code_max_rewinds;
         gcfg.code_rewind_alpha        = code_rewind_alpha;
 
@@ -256,6 +264,7 @@ int main(int argc, char ** argv) {
             rec["delphi_veto_probs"] = gres.delphi_veto_probs;
         }
         rec["mid_code_suppressed"] = gres.n_mid_code_suppressed;
+        rec["code_splices"]        = gres.n_code_splices;
         if (!gres.rewind_kinds.empty()) {
             rec["rewind_kinds"] = gres.rewind_kinds;
         }

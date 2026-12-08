@@ -1709,6 +1709,79 @@ struct code_block_tracker {
     }
 };
 
+struct completed_code_block {
+    int32_t                  entry_cp_gen_idx = -1;
+    int32_t                  start_gen_idx    = 0;
+    int32_t                  end_gen_idx      = 0;
+    std::string              decl_name;
+    std::string              norm_text;
+    std::vector<llama_token> tokens;
+    std::vector<std::string> pieces;
+    bool                     balanced         = false;
+};
+
+static std::string extract_code_decl_name(const std::string & txt) {
+    static const std::regex decl_re(
+        R"((?:^|\n)\s*(?:async\s+def|def|class|pub\s+fn|fn|struct|impl|enum|async\s+function|export\s+function|function|(?:int|void|double|float|bool|char)\s+)\s*([A-Za-z_][A-Za-z0-9_]*))");
+    std::smatch m;
+    if (std::regex_search(txt, m, decl_re) && m.size() >= 2) {
+        return m[1].str();
+    }
+    return "<anon>";
+}
+
+static std::string normalize_code_ws(const std::string & txt) {
+    std::string out;
+    out.reserve(txt.size());
+    bool in_ws = true;
+    for (char c : txt) {
+        if (c == ' ' || c == '\t' || c == '\n' || c == '\r') {
+            if (!in_ws && !out.empty()) {
+                out.push_back(' ');
+                in_ws = true;
+            }
+        } else {
+            out.push_back(c);
+            in_ws = false;
+        }
+    }
+    if (!out.empty() && out.back() == ' ') {
+        out.pop_back();
+    }
+    return out;
+}
+
+static bool is_code_balanced(const std::string & txt) {
+    int32_t par = 0, brk = 0, brc = 0;
+    bool in_sq = false, in_dq = false, esc = false;
+    for (char c : txt) {
+        if (esc) { esc = false; continue; }
+        if (c == '\\') { esc = true; continue; }
+        if (c == '\'' && !in_dq) { in_sq = !in_sq; continue; }
+        if (c == '"'  && !in_sq) { in_dq = !in_dq; continue; }
+        if (in_sq || in_dq) continue;
+        if      (c == '(') par += 1;
+        else if (c == ')') { if (--par < 0) return false; }
+        else if (c == '[') brk += 1;
+        else if (c == ']') { if (--brk < 0) return false; }
+        else if (c == '{') brc += 1;
+        else if (c == '}') { if (--brc < 0) return false; }
+    }
+    return par == 0 && brk == 0 && brc == 0;
+}
+
+static bool is_benign_design_question(const std::string & txt) {
+    // True if the realization contains a forward-planning "Wait, but [how/what/can/...]" question
+    // WITHOUT any hard error phrase ("wrong", "mistake", "not right", "doesn't work", "wait, no", "actually, no").
+    static const std::regex benign_re(
+        R"(\bwait[,!.:]?\s+but\s+(?:how|what|can|could|do|does|should|if|is|are|will|would|where|when|why)\b)",
+        std::regex::icase);
+    static const std::regex hard_err_re(
+        R"(\b(?:wait[,!.:]?\s+no|actually[,\s]+(?:no|that'?s|it'?s\s+not|i\s+(?:made|missed|forgot|misread))|not\s+(?:quite\s+)?right|wrong|incorrect|impossible|mistake|miscalculated|contradiction|bug|doesn'?t\s+(?:work|match|make\s+sense|handle)|does\s+not\s+(?:work|match)|won'?t\s+work)\b)",
+        std::regex::icase);
+    return std::regex_search(txt, benign_re) && !std::regex_search(txt, hard_err_re);
+}
+
 std::string tok_to_piece_str(const llama_vocab * vocab, llama_token tok) {
     char buf[256];
     int32_t n = llama_token_to_piece(vocab, tok, buf, (int32_t) sizeof(buf), 0, true);
@@ -2266,14 +2339,19 @@ llama_pantheon_gen_result llama_pantheon_generate(
         stack.push_back(std::move(cp0));
     }
 
+    const bool use_code_struct = cfg.code_struct_boundaries || cfg.code_splice;
     code_block_tracker code_trk;
+    std::vector<completed_code_block> code_blocks;
+    int32_t cur_code_entry_cp_gen_idx = -1;
+    int32_t cur_code_start_idx        = -1;
+    bool    revision_armed            = false;
 
     auto stack_can_push = [&](int32_t gen_idx, cp_kind kind) -> bool {
         if (stack.empty()) {
             return true;
         }
         const int32_t gap = gen_idx - stack.back().gen_idx;
-        if (cfg.code_struct_boundaries && kind == CP_CODE_EXIT) {
+        if (use_code_struct && kind == CP_CODE_EXIT) {
             return gap >= 4;
         }
         return gap >= min_unit_tokens;
@@ -2281,8 +2359,9 @@ llama_pantheon_gen_result llama_pantheon_generate(
 
     auto stack_select_target = [&](int32_t cur_gen_idx, int32_t depth_back) -> boundary_cp * {
         std::vector<size_t> elig;
-        for (size_t i = 0; i < stack.size(); ++i) {
-            const int32_t max_rw_u = (cfg.code_struct_boundaries && stack[i].kind == CP_CODE_EXIT)
+        const size_t start_i = (cfg.code_strict_guard && stack.size() > 1) ? 1 : 0;
+        for (size_t i = start_i; i < stack.size(); ++i) {
+            const int32_t max_rw_u = (use_code_struct && stack[i].kind == CP_CODE_EXIT)
                 ? 1
                 : cfg.max_rewinds_per_unit;
             if ((cur_gen_idx - stack[i].gen_idx) >= cfg.min_rewind_tokens &&
@@ -2293,7 +2372,7 @@ llama_pantheon_gen_result llama_pantheon_generate(
         if (elig.empty()) {
             return nullptr;
         }
-        if (!cfg.code_struct_boundaries) {
+        if (!use_code_struct) {
             const int32_t pick = std::clamp(depth_back, 0, (int32_t) elig.size() - 1);
             return &stack[elig[elig.size() - 1 - (size_t) pick]];
         }
@@ -2542,18 +2621,28 @@ llama_pantheon_gen_result llama_pantheon_generate(
             }
         }
 
-        if (cfg.code_struct_boundaries && use_pantheon && in_think) {
+        bool code_block_just_finished = false;
+        if (use_code_struct && use_pantheon && in_think) {
+            const bool was_in_code = code_trk.in_code();
             code_trk.feed_piece(piece);
             if ((code_trk.entered_code_on_piece || code_trk.top_level_decl_on_piece) &&
                 stack.size() > 1 && ((int32_t) gen_ids.size() - stack.back().gen_idx) <= 24) {
                 stack.back().kind = CP_CODE_ENTRY;
+            }
+            if (cfg.code_splice) {
+                if (!was_in_code && (code_trk.in_code() || code_trk.entered_code_on_piece) && cur_code_start_idx < 0) {
+                    cur_code_entry_cp_gen_idx = stack.empty() ? 0 : stack.back().gen_idx;
+                    cur_code_start_idx        = cur_code_entry_cp_gen_idx;
+                } else if (was_in_code && !code_trk.in_code() && cur_code_start_idx >= 0) {
+                    code_block_just_finished = true;
+                }
             }
         }
 
         const char * b_reason = (use_pantheon && in_think) ? llama_pantheon::classify_boundary(prev_tail, piece) : nullptr;
         cp_kind push_kind = CP_PROSE_UNIT;
         bool suppress_cp = false;
-        if (cfg.code_struct_boundaries && use_pantheon && in_think && b_reason != nullptr) {
+        if (use_code_struct && use_pantheon && in_think && b_reason != nullptr) {
             if (code_trk.exited_code_on_piece) {
                 push_kind = CP_CODE_EXIT;
             } else if (code_trk.in_code()) {
@@ -2676,6 +2765,140 @@ llama_pantheon_gen_result llama_pantheon_generate(
             last_delphi_prob = ev.delphi_prob;
         }
 
+        // 3a-0. Deferred Code-Block Splice: finalize completed code block and replace v1 with v2 if revised
+        if (cfg.code_splice && code_block_just_finished && cur_code_start_idx >= 0 &&
+            cur_code_start_idx < (int32_t) gen_ids.size()) {
+            completed_code_block blk;
+            blk.entry_cp_gen_idx = cur_code_entry_cp_gen_idx;
+            blk.start_gen_idx    = cur_code_start_idx;
+            blk.end_gen_idx      = (int32_t) gen_ids.size();
+            std::string raw_blk;
+            for (int32_t i = blk.start_gen_idx; i < blk.end_gen_idx; ++i) {
+                blk.tokens.push_back(gen_ids[(size_t) i]);
+                blk.pieces.push_back(gen_pieces[(size_t) i]);
+                raw_blk += gen_pieces[(size_t) i];
+            }
+            blk.decl_name = extract_code_decl_name(raw_blk);
+            blk.norm_text = normalize_code_ws(raw_blk);
+            blk.balanced  = is_code_balanced(raw_blk);
+            cur_code_start_idx        = -1;
+            cur_code_entry_cp_gen_idx = -1;
+
+            bool spliced = false;
+            if (revision_armed && !code_blocks.empty() && blk.balanced &&
+                (int32_t) blk.tokens.size() >= 8 && (int32_t) blk.tokens.size() <= 512 &&
+                res.n_rewinds < eff_max_rewinds) {
+                // Match newest prior block with same declaration name and changed body
+                for (int32_t bi = (int32_t) code_blocks.size() - 1; bi >= 0; --bi) {
+                    const auto & v1 = code_blocks[(size_t) bi];
+                    if (v1.decl_name != blk.decl_name) continue;
+                    if (v1.norm_text == blk.norm_text) continue;
+                    if ((int32_t) blk.tokens.size() < std::max<int32_t>(8, (int32_t) v1.tokens.size() / 2)) continue;
+                    // Locate v1's entry checkpoint on stack (never overwrite cp0 prompt)
+                    boundary_cp * target = nullptr;
+                    for (size_t si = 1; si < stack.size(); ++si) {
+                        if (stack[si].gen_idx == v1.entry_cp_gen_idx) {
+                            target = &stack[si];
+                            break;
+                        }
+                    }
+                    if (!target) continue;
+                    const std::string fp = "splice:" + std::to_string(target->gen_idx) + ":" + make_fingerprint(blk.norm_text);
+                    if (pruned_fingerprints.count(fp) > 0) continue;
+                    pruned_fingerprints.insert(fp);
+
+                    recr_snap_guard snap_t2(llama_recr_snap_capture(ctx, 0));
+                    const float splice_alpha = (cfg.code_rewind_alpha >= 0.0f) ? cfg.code_rewind_alpha : 1.0f;
+                    const bool ok_rw = llama_recr_rewind_blend(
+                        ctx, 0, target->abs_seq_len,
+                        target->snap.ptr, snap_t2.ptr,
+                        nullptr, 0, splice_alpha, cfg.norm_preserve);
+                    if (ok_rw) {
+                        const int32_t     t_gen_idx = target->gen_idx;
+                        const int32_t     rw_len    = std::max<int32_t>(1, (int32_t) gen_ids.size() - t_gen_idx);
+                        const llama_pos   t_abs_len = target->abs_seq_len;
+                        const llama_token re_tok    = target->reentry_tok;
+                        target->rewind_count += 1;
+                        pos_rewind_counts[t_gen_idx] = target->rewind_count;
+
+                        while (!stack.empty() && stack.back().gen_idx > t_gen_idx) {
+                            stack.pop_back();
+                        }
+                        code_blocks.resize((size_t) bi);
+                        gen_ids.resize((size_t) t_gen_idx);
+                        gen_pieces.resize((size_t) t_gen_idx);
+                        close_think_armed = false;
+                        last_delphi_prob  = -1.0f;
+                        revision_armed    = false;
+                        prev_recr_state.reset();
+                        gpu_feat.reset_prev();
+                        pantheon->on_rewind(sess);
+
+                        bool decode_err = false;
+                        if (decode_one(ctx, re_tok, t_abs_len) != 0) {
+                            res.finish_reason = "decode_error";
+                            decode_err = true;
+                        } else {
+                            cur_pos = t_abs_len + 1;
+                            res.total_fwd_steps += 1;
+                            for (size_t k = 0; k < blk.tokens.size(); ++k) {
+                                if (res.total_fwd_steps >= cfg.max_new || (int32_t) gen_ids.size() >= cfg.max_new) {
+                                    break;
+                                }
+                                const llama_token rtok = blk.tokens[k];
+                                gen_ids.push_back(rtok);
+                                gen_pieces.push_back(blk.pieces[k]);
+                                llama_sampler_accept(smpl, rtok);
+                                if (decode_one(ctx, rtok, cur_pos) != 0) {
+                                    res.finish_reason = "decode_error";
+                                    decode_err = true;
+                                    break;
+                                }
+                                cur_pos += 1;
+                                res.total_fwd_steps += 1;
+                                if ((int32_t) cur_pos > res.peak_kv) {
+                                    res.peak_kv = (int32_t) cur_pos;
+                                }
+                                if (cfg.on_step_telemetry) {
+                                    int32_t passes = 1;
+                                    bool    skipped = false;
+                                    cfg.on_step_telemetry(passes, skipped);
+                                    res.sum_passes += passes;
+                                    if (skipped) res.n_t1_skips += 1;
+                                } else {
+                                    res.sum_passes += 1;
+                                }
+                            }
+                        }
+                        code_trk.rebuild(gen_pieces);
+                        blk.entry_cp_gen_idx = t_gen_idx;
+                        blk.start_gen_idx    = t_gen_idx;
+                        blk.end_gen_idx      = (int32_t) gen_ids.size();
+                        code_blocks.push_back(std::move(blk));
+                        res.n_rewinds += 1;
+                        res.n_code_splices += 1;
+                        res.rewind_kinds.push_back("code_splice");
+                        rw_fwd_steps.push_back(res.total_fwd_steps);
+                        max_rw_len      = std::max(max_rw_len, rw_len);
+                        last_rw_gen_idx = (int32_t) gen_ids.size();
+                        cooldown        = cfg.cooldown_tokens;
+                        spliced         = true;
+                        if (decode_err) {
+                            break;
+                        }
+                    }
+                    break;
+                }
+            }
+            if (spliced) {
+                if (res.finish_reason == "decode_error") {
+                    break;
+                }
+                continue;
+            }
+            code_blocks.push_back(std::move(blk));
+        }
+
         // 3a. Delphi continuous thinking-effort early closure
         if (pantheon->has_delphi() && in_think && !crystal_active &&
             think_end_id != LLAMA_TOKEN_NULL && (int32_t) gen_ids.size() >= eff_min_think) {
@@ -2725,9 +2948,10 @@ llama_pantheon_gen_result llama_pantheon_generate(
                 real_so_far += gen_pieces[(size_t) i];
             }
             if (cfg.require_confirm && !crystal_confirmed) {
-                if (llama_pantheon::detect_strict_contradiction(real_so_far)) {
+                const bool benign_q = cfg.code_strict_guard && is_benign_design_question(real_so_far);
+                if (!benign_q && llama_pantheon::detect_strict_contradiction(real_so_far)) {
                     crystal_confirmed = true;
-                } else if (ev.onset_triggered && llama_pantheon::detect_lexical_backtrack(real_so_far)) {
+                } else if (!benign_q && ev.onset_triggered && llama_pantheon::detect_lexical_backtrack(real_so_far)) {
                     crystal_confirmed = true;
                 }
             }
@@ -2742,6 +2966,12 @@ llama_pantheon_gen_result llama_pantheon_generate(
             if (c_end) {
                 crystal_active = false;
                 if ((cfg.require_confirm && !crystal_confirmed) || !substantive_ok) {
+                    cooldown = cfg.cooldown_tokens;
+                    continue;
+                }
+                // Deferred Code-Block Splice: once Draft v1 exists, arm revision instead of immediately wiping v1
+                if (cfg.code_splice && !code_blocks.empty()) {
+                    revision_armed = true;
                     cooldown = cfg.cooldown_tokens;
                     continue;
                 }
@@ -2760,7 +2990,7 @@ llama_pantheon_gen_result llama_pantheon_generate(
 
                     recr_snap_guard snap_t2(llama_recr_snap_capture(ctx, 0));
                     const auto & alphas = pantheon->gdn_alphas();
-                    const bool across_code = cfg.code_struct_boundaries &&
+                    const bool across_code = use_code_struct &&
                         (target->kind == CP_CODE_ENTRY || code_trk.in_code());
                     const bool use_code_alpha = across_code && cfg.code_rewind_alpha >= 0.0f;
                     const bool ok_rw = llama_recr_rewind_blend(
@@ -2782,9 +3012,16 @@ llama_pantheon_gen_result llama_pantheon_generate(
                         while (!stack.empty() && stack.back().gen_idx > t_gen_idx) {
                             stack.pop_back();
                         }
+                        while (!code_blocks.empty() && code_blocks.back().end_gen_idx > t_gen_idx) {
+                            code_blocks.pop_back();
+                        }
+                        if (cur_code_start_idx > t_gen_idx) {
+                            cur_code_start_idx        = -1;
+                            cur_code_entry_cp_gen_idx = -1;
+                        }
                         gen_ids.resize((size_t) t_gen_idx);
                         gen_pieces.resize((size_t) t_gen_idx);
-                        if (cfg.code_struct_boundaries) {
+                        if (use_code_struct) {
                             code_trk.rebuild(gen_pieces);
                         }
                         close_think_armed = false;
