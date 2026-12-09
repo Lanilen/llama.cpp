@@ -75,6 +75,15 @@ target_compile_features   (llama PRIVATE cxx_std_17) # don't bump
 find_package(Threads REQUIRED)
 target_link_libraries(llama PUBLIC ggml PRIVATE Threads::Threads)
 
+# Enable native SIMD (AVX2 + F16C + FMA) for L3-resident Pantheon matvecs
+if (NOT MSVC)
+    if (GGML_NATIVE)
+        set_source_files_properties(llama-pantheon.cpp PROPERTIES COMPILE_OPTIONS "-march=native")
+    elseif (CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64)$" AND GGML_AVX2 AND GGML_F16C)
+        set_source_files_properties(llama-pantheon.cpp PROPERTIES COMPILE_OPTIONS "-mavx2;-mf16c;-mfma")
+    endif()
+endif()
+
 if (BUILD_SHARED_LIBS)
     set_target_properties(llama PROPERTIES POSITION_INDEPENDENT_CODE ON)
     target_compile_definitions(llama PRIVATE LLAMA_BUILD)
