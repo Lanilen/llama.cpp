@@ -36,6 +36,7 @@
 		OPEN_OVERLAY_SELECTOR,
 		PROMPT_CONTENT_SEPARATOR,
 		SETTING_CONFIG_DEFAULT,
+		SETTINGS_KEYS,
 		SYSTEM_MESSAGE_PLACEHOLDER,
 		VOICE_EDITOR_SELECTOR
 	} from '#lib/constants/index.ts';
@@ -99,8 +100,6 @@
 		disabled?: boolean;
 		/** Grow into a large editor once the message holds markdown or several lines. */
 		expandable?: boolean;
-		/** On a desktop, keep a message of one line on the actions' row, in a pill. */
-		singleRow?: boolean;
 		isLoading?: boolean;
 		placeholder?: string;
 		showAddButton?: boolean;
@@ -142,7 +141,6 @@
 		showAddButton = true,
 		showBackgroundTasks = false,
 		showModelSelector = true,
-		singleRow = false,
 		systemMode = false,
 		uploadedFiles = $bindable([]),
 		value = $bindable(''),
@@ -203,9 +201,13 @@
 
 		return content && content.trim() && content !== SYSTEM_MESSAGE_PLACEHOLDER ? content : null;
 	});
-	let systemMessageChip = $derived(
-		conversationsStore.activeConversation ? systemMessage?.content : undefined
-	);
+	// only one written for this chat: the global one from Settings needs no reminder
+	let systemMessageChip = $derived.by(() => {
+		const content = conversationsStore.activeConversation ? systemMessage?.content : undefined;
+		const globalContent = String(settingsStore.config[SETTINGS_KEYS.SYSTEM_MESSAGE] ?? '');
+
+		return content && content.trim() !== globalContent.trim() ? content : undefined;
+	});
 
 	// the card eases only while the agent controls swap places; a route change, a new chat or the
 	// first measurement put it where it belongs at once
@@ -405,8 +407,7 @@
 	let wrappedAtLength = Infinity;
 	let lastLength = 0;
 	let canBeSingleRow = $derived(
-		singleRow &&
-			!deviceStore.isMobile &&
+		!deviceStore.isMobile &&
 			!isExpanded &&
 			!voice.isActive &&
 			!hasAttachments &&
