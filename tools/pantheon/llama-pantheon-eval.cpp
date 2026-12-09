@@ -69,6 +69,8 @@ int main(int argc, char ** argv) {
     bool        code_strict_guard      = false;
     int32_t     code_max_rewinds       = -1;
     float       code_rewind_alpha      = -1.0f;
+    float       pantheon_pre_thr       = -1.0f;
+    float       pantheon_onset_thr     = -1.0f;
 
     std::vector<char *> fwd_argv;
     fwd_argv.push_back(argv[0]);
@@ -119,6 +121,10 @@ int main(int argc, char ** argv) {
             code_max_rewinds = std::atoi(argv[++i]);
         } else if (std::strcmp(argv[i], "--code-rewind-alpha") == 0 && i + 1 < argc) {
             code_rewind_alpha = (float) std::atof(argv[++i]);
+        } else if (std::strcmp(argv[i], "--pantheon-pre-thr") == 0 && i + 1 < argc) {
+            pantheon_pre_thr = (float) std::atof(argv[++i]);
+        } else if (std::strcmp(argv[i], "--pantheon-onset-thr") == 0 && i + 1 < argc) {
+            pantheon_onset_thr = (float) std::atof(argv[++i]);
         } else {
             fwd_argv.push_back(argv[i]);
         }
@@ -231,6 +237,8 @@ int main(int argc, char ** argv) {
         gcfg.code_strict_guard        = code_strict_guard;
         gcfg.code_max_rewinds         = code_max_rewinds;
         gcfg.code_rewind_alpha        = code_rewind_alpha;
+        gcfg.pre_thr                  = pantheon_pre_thr;
+        gcfg.onset_thr                = pantheon_onset_thr;
 
         const auto gres = llama_pantheon_generate(ctx, model, pantheon.get(), prompt_toks, gcfg);
         const double tok_s = gres.elapsed_ms > 0.0 ? (1000.0 * (double) gres.total_fwd_steps / gres.elapsed_ms) : 0.0;
@@ -257,6 +265,10 @@ int main(int argc, char ** argv) {
         }
         rec["mid_code_suppressed"] = gres.n_mid_code_suppressed;
         rec["code_splices"]        = gres.n_code_splices;
+        rec["max_pre_prob"]        = gres.max_pre_prob;
+        rec["max_onset_prob"]      = gres.max_onset_prob;
+        rec["n_pre_triggers"]      = gres.n_pre_triggers;
+        rec["n_onset_triggers"]    = gres.n_onset_triggers;
         if (!gres.rewind_kinds.empty()) {
             rec["rewind_kinds"] = gres.rewind_kinds;
         }
