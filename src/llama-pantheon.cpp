@@ -931,6 +931,8 @@ struct llama_pantheon::impl {
     bool    has_onset       = false;
     bool    has_delphi      = false;
     bool    has_gdn_gates   = false;
+    float   default_pre_thr   = 0.72f;
+    float   default_onset_thr = 0.65f;
 
     std::vector<std::string> experts;
     std::vector<int32_t>     domain_p10;
@@ -1022,6 +1024,8 @@ std::unique_ptr<llama_pantheon> llama_pantheon::load(const std::string & path) {
     m.has_onset         = kv_bool(gctx.get(), "pantheon.has_onset", false);
     m.has_delphi        = kv_bool(gctx.get(), "pantheon.has_delphi", false);
     m.has_gdn_gates     = kv_bool(gctx.get(), "pantheon.has_gdn_gates", false);
+    m.default_pre_thr   = kv_f32(gctx.get(), "pantheon.strict_pre.thr", 0.72f);
+    m.default_onset_thr = kv_f32(gctx.get(), "pantheon.onset.thr", 0.65f);
 
     const int64_t exp_id = gguf_find_key(gctx.get(), "pantheon.experts");
     if (exp_id < 0) {
@@ -1075,9 +1079,10 @@ std::unique_ptr<llama_pantheon> llama_pantheon::load(const std::string & path) {
         return nullptr;
     }
 
-    LLAMA_LOG_INFO("%s: loaded '%s' (d=%d, gdn_dim=%d, experts=%zu, depth=%d, delphi=%d, gdn_gates=%zu)\n",
+    LLAMA_LOG_INFO("%s: loaded '%s' (d=%d, gdn_dim=%d, experts=%zu, depth=%d, delphi=%d, gdn_gates=%zu, pre_thr=%.4f, onset_thr=%.4f)\n",
         __func__, path.c_str(), m.d_model, m.gdn_dim, m.experts.size(),
-        (int) m.has_trained_depth, (int) m.has_delphi, m.gdn_alphas.size());
+        (int) m.has_trained_depth, (int) m.has_delphi, m.gdn_alphas.size(),
+        m.default_pre_thr, m.default_onset_thr);
     return res;
 }
 
@@ -1093,7 +1098,9 @@ void llama_pantheon::attach_taps(llama_context * ctx) const {
 llama_pantheon::session llama_pantheon::new_session(llama_pantheon_effort effort) const {
     session s;
     auto & si = *s.impl;
-    si.effort = effort;
+    si.effort    = effort;
+    si.pre_thr   = pimpl->default_pre_thr;
+    si.onset_thr = pimpl->default_onset_thr;
     switch (effort) {
         case LLAMA_PANTHEON_EFFORT_OFF:
             si.delphi_enabled = false;
@@ -1118,6 +1125,16 @@ llama_pantheon::session llama_pantheon::new_session(llama_pantheon_effort effort
     si.pre_exp_h.resize(pimpl->experts.size());
     si.onset_exp_h.resize(pimpl->experts.size());
     return s;
+}
+
+void llama_pantheon::set_thresholds(session & sess, float pre_thr, float onset_thr) const {
+    auto & si = *sess.impl;
+    if (pre_thr >= 0.0f) {
+        si.pre_thr = pre_thr;
+    }
+    if (onset_thr >= 0.0f) {
+        si.onset_thr = onset_thr;
+    }
 }
 
 void llama_pantheon::reset_session(session & sess, const float * prompt_anchor) const {
@@ -2308,6 +2325,7 @@ llama_pantheon_gen_result llama_pantheon_generate(
 
     if (use_pantheon) {
         sess = pantheon->new_session(cfg.effort);
+        pantheon->set_thresholds(sess, cfg.pre_thr, cfg.onset_thr);
         const float * anchor_ptr = llama_get_embeddings_layer_inp(ctx, (uint32_t) (pantheon->anchor_layer() + 1));
         const float * h0_ptr     = llama_get_embeddings_layer_inp(ctx, (uint32_t) (pantheon->monitor_layer() + 1));
         pantheon->reset_session(sess, anchor_ptr);
@@ -2764,6 +2782,18 @@ llama_pantheon_gen_result llama_pantheon_generate(
         const int64_t tp0 = pnow();
         const auto ev = pantheon->step(sess, h_t, latest_cp.hidden_anchor.data(), gdn_ptr, cur_sc, in_think);
         if (pan_prof) pt_step += pnow() - tp0;
+        if (ev.pre_prob > res.max_pre_prob) {
+            res.max_pre_prob = ev.pre_prob;
+        }
+        if (ev.onset_prob > res.max_onset_prob) {
+            res.max_onset_prob = ev.onset_prob;
+        }
+        if (ev.pre_triggered) {
+            res.n_pre_triggers += 1;
+        }
+        if (ev.onset_triggered) {
+            res.n_onset_triggers += 1;
+        }
         if (ev.delphi_prob >= 0.0f) {
             last_delphi_prob = ev.delphi_prob;
         }

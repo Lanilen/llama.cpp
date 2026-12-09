@@ -84,6 +84,9 @@ public:
     // Reset session with prompt anchor (`d_model` floats) and compute top-k domain routing + Delphi floor.
     void reset_session(session & sess, const float * prompt_anchor) const;
 
+    // Override per-session strict_pre / onset firing thresholds (negative = keep GGUF/default).
+    void set_thresholds(session & sess, float pre_thr, float onset_thr) const;
+
     // Clear transient GRU & streak state after a rewind (preserves prompt routing & Delphi floor).
     void on_rewind(session & sess) const;
 
@@ -165,6 +168,8 @@ struct llama_pantheon_gen_config {
     bool                        code_strict_guard        = false; // Ignore benign "Wait, but how/what..." design questions and protect cp0 prompt from depth=2 wipes
     int32_t                     code_max_rewinds         = -1;    // >=0 overrides eff_max_rewinds==0 (artemis/hephaestus)
     float                       code_rewind_alpha        = -1.0f; // >=0 overrides GDN rewind alpha across code blocks (e.g. 1.0 = pure snap restore)
+    float                       pre_thr                  = -1.0f; // >=0 overrides strict_pre trigger threshold (else GGUF/0.72 default)
+    float                       onset_thr                = -1.0f; // >=0 overrides onset trigger threshold (else GGUF/0.65 default)
     int32_t                     max_checkpoints          = 32;
     int32_t                     min_rewind_tokens    = 20;
     int32_t                     max_rewinds_per_unit = 2;
@@ -200,6 +205,10 @@ struct llama_pantheon_gen_result {
     std::vector<float>       delphi_veto_probs;
     int32_t                  n_mid_code_suppressed = 0;
     int32_t                  n_code_splices        = 0;
+    float                    max_pre_prob          = 0.0f;
+    float                    max_onset_prob        = 0.0f;
+    int32_t                  n_pre_triggers        = 0;
+    int32_t                  n_onset_triggers      = 0;
     std::vector<std::string> rewind_kinds;
     double                   elapsed_ms            = 0.0;
 };
