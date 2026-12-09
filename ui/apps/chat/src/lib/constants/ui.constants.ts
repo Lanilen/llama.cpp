@@ -10,7 +10,7 @@ import { UI_DATA_ATTRS as LIB_UI_DATA_ATTRS } from '@ggml-org/llama-ui/constants
 import Plus from '@lucide/svelte/icons/plus';
 import Search from '@lucide/svelte/icons/search';
 import Settings from '@lucide/svelte/icons/settings';
-import McpLogo from '#lib/components/app/mcp/McpLogo.svelte';
+import McpLogo from '#lib/components/app/misc/McpLogo.svelte';
 import { SidebarAction, ToolSource } from '#lib/enums/index.ts';
 import type { DesktopIconStripItem } from '#lib/types/index.ts';
 
@@ -93,7 +93,6 @@ export const TOOL_GROUP_LABELS = {
 export const TOOL_SERVER_LABELS = {
 	[ToolSource.BROWSER]: 'Browser Tools',
 	[ToolSource.CUSTOM]: 'Custom Tools',
-	[ToolSource.MCP]: 'MCP Tools',
 	[ToolSource.SERVER]: 'Server Tools'
 } as const;
 
