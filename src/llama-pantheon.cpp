@@ -1391,7 +1391,7 @@ bool llama_pantheon::detect_strict_contradiction(const std::string & text) {
         std::regex(R"(\bactually[,\s]+(?:no|wait|that'?s|it'?s\s+not|we\s+need|i\s+(?:made|missed|forgot|misread)))", std::regex::icase),
         std::regex(R"((?:^|\n|[.!?]\s+)no[,!]\s+(?:wait|that|actually|it)\b)", std::regex::icase),
         std::regex(R"(\b(?:that'?s|this\s+is|that\s+is)\s+(?:not\s+(?:quite\s+)?right|wrong|incorrect|impossible|a\s+mistake|backwards)\b)", std::regex::icase),
-        std::regex(R"(\b(?:oops|my\s+bad|i\s+made\s+a\s+mistake|i\s+misread|i\s+miscalculated|contradiction|bug)\b)", std::regex::icase),
+        std::regex(R"(\b(?:oops|my\s+bad|i\s+made\s+a\s+mistake|i\s+misread|i\s+miscalculated|contradiction)\b)", std::regex::icase),
         std::regex(R"(\b(?:doesn'?t|does\s+not|won'?t|cannot|can'?t)\s+(?:work|match|make\s+sense|hold|satisfy|handle)\b)", std::regex::icase),
         std::regex(R"(\bhold\s+on\b)", std::regex::icase),
     };
@@ -1777,7 +1777,7 @@ static bool is_benign_design_question(const std::string & txt) {
         R"(\bwait[,!.:]?\s+but\s+(?:how|what|can|could|do|does|should|if|is|are|will|would|where|when|why)\b)",
         std::regex::icase);
     static const std::regex hard_err_re(
-        R"(\b(?:wait[,!.:]?\s+no|actually[,\s]+(?:no|that'?s|it'?s\s+not|i\s+(?:made|missed|forgot|misread))|not\s+(?:quite\s+)?right|wrong|incorrect|impossible|mistake|miscalculated|contradiction|bug|doesn'?t\s+(?:work|match|make\s+sense|handle)|does\s+not\s+(?:work|match)|won'?t\s+work)\b)",
+        R"(\b(?:wait[,!.:]?\s+no|actually[,\s]+(?:no|that'?s|it'?s\s+not|i\s+(?:made|missed|forgot|misread))|not\s+(?:quite\s+)?right|wrong|incorrect|impossible|mistake|miscalculated|contradiction|doesn'?t\s+(?:work|match|make\s+sense|handle)|does\s+not\s+(?:work|match)|won'?t\s+work)\b)",
         std::regex::icase);
     return std::regex_search(txt, benign_re) && !std::regex_search(txt, hard_err_re);
 }
