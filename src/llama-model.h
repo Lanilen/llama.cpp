@@ -116,7 +116,7 @@ enum llm_type {
     LLM_TYPE_10B_128x3_66B,
     LLM_TYPE_57B_A14B,
     LLM_TYPE_816B_A42B,
-    LLM_TYPE_78B_A3_5B,  // Kolibri1
+    LLM_TYPE_78B_A3_5B,  // Bienenelfe1
     LLM_TYPE_17B_16E, // llama4 Scout
     LLM_TYPE_17B_128E, // llama4 Maverick
     LLM_TYPE_A13B,
@@ -294,6 +294,8 @@ struct llama_layer {
     struct ggml_tensor * attn_post_norm  = nullptr;
     struct ggml_tensor * ffn_sub_norm    = nullptr;
     struct ggml_tensor * attn_norm_cross = nullptr;
+    struct ggml_tensor * attn_q_norm_cross = nullptr;
+    struct ggml_tensor * attn_k_norm_cross = nullptr;
     struct ggml_tensor * attn_norm_enc   = nullptr;
     struct ggml_tensor * ssm_norm        = nullptr;
     struct ggml_tensor * ssm_dt_norm     = nullptr;
@@ -939,6 +941,7 @@ struct llama_model {
     std::shared_ptr<struct llama_mod_dict> mod; // the buffer and the host's view of the slots
 
     // dspark
+    struct ggml_tensor * fc_norm = nullptr;
     struct ggml_tensor * dspark_markov_w1   = nullptr;
     struct ggml_tensor * dspark_markov_w2   = nullptr;
     struct ggml_tensor * dspark_conf_proj   = nullptr;
