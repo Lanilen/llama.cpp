@@ -1973,7 +1973,7 @@ void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgra
             return false;
         };
         for (int k = 0; k < next->n_inputs && split->overlap; k++) {
-            split->overlap = !from_split(next->inputs[k]);
+            split->overlap = !from_split(next->inputs[k].tensor);
         }
         for (int j = next->i_start; j < next->i_end && split->overlap; j++) {
             for (int k = 0; k < GGML_MAX_SRC && split->overlap; k++) {
