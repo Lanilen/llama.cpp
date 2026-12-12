@@ -1698,10 +1698,10 @@ struct llama_moe_cache::impl {
             }
         }
 
-        // the state on the device, for the groups that the device can look up: per-expert scales are not in memory that it reads
+        // the state on the device, for the groups that the device can look up (per-expert scales run in the graph by expert id, not slot)
         for (size_t ig = 0; ig < groups.size(); ++ig) {
             group & g = groups[ig];
-            if (mode != LLAMA_MOE_CACHE_MODE_LRU || !in_graph || g.n_slots == 0 || std::any_of(g.scale_rows.begin(), g.scale_rows.end(), [](const auto & rows) { return rows[0] > 0 || rows[1] > 0; })) {
+            if (mode != LLAMA_MOE_CACHE_MODE_LRU || !in_graph || g.n_slots == 0) {
                 continue;
             }
             const int64_t n_expert = g.ref[0]->ne[2];
