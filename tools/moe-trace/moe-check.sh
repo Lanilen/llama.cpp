@@ -78,8 +78,8 @@ OPS_SPARSE=TOP_K_MASK,LIGHTNING_INDEXER
 ops_ok()     { local log=$1; shift; "$BIN/test-backend-ops" -b "$DEV" "$@" > "$OUT/$log.txt" 2>&1 && grep -aq "Backend $DEV: .*OK" "$OUT/$log.txt"; }
 ops_fork()   { ops_ok ops-fork -o $OPS_FORK; }
 ops_nofp16() { GGML_VK_DISABLE_F16=1 ops_ok ops-no-fp16 -o MUL_MAT_ID,TOP_K,$OPS_SPARSE; }
-# the sparse-attention ops must run on a GPU without fp16, not fall back to the CPU
-ops_sparse() { GGML_VK_DISABLE_F16=1 ops_ok ops-sparse -o $OPS_SPARSE && ! grep -a "not supported" "$OUT/ops-sparse.txt"; }
+# the sparse-attention ops must run on a GPU without fp16, not fall back to the CPU (except f8_e4m3, unsupported on Vulkan)
+ops_sparse() { GGML_VK_DISABLE_F16=1 ops_ok ops-sparse -o $OPS_SPARSE && ! grep -a "not supported" "$OUT/ops-sparse.txt" | grep -qv "type_K=f8_e4m3"; }
 if [ -n "$QUICK" ]; then
   run ops-fork "test-backend-ops -o $OPS_FORK on $DEV" ops_fork
 fi
