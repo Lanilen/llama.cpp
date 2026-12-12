@@ -155,6 +155,28 @@ static vk_device_architecture get_device_architecture(const vk::PhysicalDevice& 
 bool ggml_vk_lightning_indexer_k_type_supported(ggml_type type) {
     return std::find(lightning_indexer_k_types.begin(), lightning_indexer_k_types.end(), type) != lightning_indexer_k_types.end();
 }
+
+// needs to stay aligned with the shared arrays in lightning_indexer.comp
+static bool ggml_vk_lightning_indexer_shmem_support(const vk_device& device) {
+    const uint32_t head_size = 128;
+    const uint32_t BK = 64;
+    const uint32_t BT = 8;
+    // FLOAT_TYPE is float16_t in the FLOAT16 variant and float otherwise
+    const uint32_t float_type_size = device->fp16 ? sizeof(ggml_fp16_t) : sizeof(float);
+
+    const uint32_t k_tile  = BK * (head_size + 4) * float_type_size; // FLOAT_TYPEV4 k_tile[BK * K_STRIDE]
+    const uint32_t q_tile  = BT * head_size * float_type_size;       // FLOAT_TYPEV4 q_tile[BT][HEAD_SIZE / 4]
+    const uint32_t w_tile  = BT * sizeof(float);                     // float w_tile[BT]
+    const uint32_t kvalues = 16 * float_type_size;                   // FLOAT_TYPE kvalues_iq4nl[16]
+
+    const uint32_t total_size = k_tile + q_tile + w_tile + kvalues;
+    const bool supported = total_size <= device->properties.limits.maxComputeSharedMemorySize;
+
+    VK_LOG_DEBUG("ggml_vk_lightning_indexer_shmem_support(fp16=" << device->fp16 << ", total_size=" << total_size << ", supported=" << supported);
+
+    return supported;
+}
+
 void ggml_vk_print_device_fault_info(const vk_device& device) {
     if (!device->device_fault || !device->pfn_vkGetDeviceFaultInfoEXT) {
         return;
@@ -4613,9 +4635,10 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
 
     for (ggml_type k_type : lightning_indexer_k_types) {
         const std::string name = "lightning_indexer_" + std::string(ggml_type_name(k_type)) + "_k_f32";
-        ggml_vk_create_pipeline(device, device->pipeline_lightning_indexer_f32[k_type], name.c_str(), device->fp16 ? lightning_indexer_f32_len : lightning_indexer_f32_fp32_len, device->fp16 ? lightning_indexer_f32_data : lightning_indexer_f32_fp32_data, "main", 5, sizeof(vk_op_lightning_indexer_push_constants), {1, 1, 1}, {(uint32_t)k_type, fa_block_bytes(k_type)}, 1, true);
+        const size_t li_len  = device->fp16 ? lightning_indexer_f32_len  : lightning_indexer_f32_fp32_len;
+        const void * li_data = device->fp16 ? (const void *) lightning_indexer_f32_data : (const void *) lightning_indexer_f32_fp32_data;
+        ggml_vk_create_pipeline(device, device->pipeline_lightning_indexer_f32[k_type], name.c_str(), li_len, li_data, "main", 5, sizeof(vk_op_lightning_indexer_push_constants), {1, 1, 1}, {(uint32_t)k_type, fa_block_bytes(k_type)}, 1, true);
     }
-
 
     {
         const uint32_t gdn_sizes[] = {16, 32, 64, 128};
@@ -20541,22 +20564,13 @@ static bool ggml_backend_vk_device_supports_op(ggml_backend_dev_t dev, const ggm
 
                 // the q/w/m types and the shape relationships between q, k, w, m and dst
                 // are already asserted in ggml_lightning_indexer()
-                if (!ggml_vk_lightning_indexer_k_type_supported(k->type)) {
+                if (!ggml_vk_lightning_indexer_k_type_supported(k->type) || !ggml_vk_lightning_indexer_shmem_support(device)) {
                     return false;
                 }
 
                 // the shader block size is hardcoded to head size 128
                 if (q->ne[0] != 128) {
                     return false;
-                }
-
-                // without fp16 the k/q tiles are vec4, see lightning_indexer.comp
-                if (!device->fp16) {
-                    const size_t BK = 64, BT = 8, D = 128;
-                    const size_t shmem_size = (BK * (D / 4 + 1) + BT * D / 4) * 4 * sizeof(float) + BT * sizeof(float) + 16 * sizeof(float);
-                    if (shmem_size > device->properties.limits.maxComputeSharedMemorySize) {
-                        return false;
-                    }
                 }
 
                 // the shader indexes the buffers by element stride, and is dispatched
