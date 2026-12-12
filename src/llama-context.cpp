@@ -698,7 +698,7 @@ llama_context::~llama_context() {
         g_moe_resize.followers--;
     }
 
-    // the MoE cache waits for its uploads on the backends, which are freed before the members declared after them
+    // the MoE cache waits for its uploads on the backends and reads its counters from the devices
     moe_cache.reset();
 
     // when training, ggml_opt allocates extra buffers through the scheduler, so the sizes no longer match the expectation
