@@ -18659,7 +18659,8 @@ void ggml_vk_graph_optimize(ggml_backend_t backend, struct ggml_cgraph * graph, 
     static const bool no_hoist = getenv("GGML_VK_DISABLE_BIAS_MASK_HOIST") != nullptr;
     if (!no_hoist) {
         const int len = (int) bias_mask_pattern.size();
-        const int max_extra = 8;
+        // upstream #33726 expands the rel-bias SUB before the KV stores, so Q/K/V prep and KV writes land between SUB and PERMUTE
+        const int max_extra = 64;
         for (int s = 0; s + len <= graph->n_nodes; ++s) {
             if (graph->nodes[s]->op != GGML_OP_SUB) {
                 continue;
