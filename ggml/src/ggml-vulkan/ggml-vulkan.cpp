@@ -2378,7 +2378,7 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
         if (device->architecture == AMD_RDNA4) {
             // MUL_MAT_ID's large tile, which RDNA4 uses (see mul_mat_id_l), at 64 x 128: with the medium 128 x 64 above it made
             // the expert matmuls of 8192 tokens 5-16% faster than with the old medium alone (fn-tile3)
-            l_warptile_mmqid_cm1_int = { cm1_bs( 64, 128),  64, 128, 32, std::min(cm1_sg,  64u), 32, 2, itm, itn, itk, cm1_sg, (uint32_t)device->architecture };
+            l_warptile_mmqid_cm1_int = { cm1_bs( 64, 128),  64, 128, 32, std::min(cm1_sg,  64u), 32, 2, itm, itn, itk, cm1_sg, (uint32_t)device->architecture, cm1_magic_bias };
         }
         m_warptile_mmqid_cm1_int = m_warptile_mmq_cm1_int;
         s_warptile_mmqid_cm1_int = s_warptile_mmq_cm1_int;
