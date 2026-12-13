@@ -3,6 +3,51 @@
 What changed in the fork's `polaris` branch at each landing and each upstream merge, with the measurements that
 accepted it, newest first. [FORK.md](FORK.md) describes the fork as it is; this file is its history.
 
+## 2026-12-13: Upstream merge 8 (to `442cadfdc`)
+
+`polaris` `182f1aa79` → `9bdd3bab1` (plus this docs commit), staged across 28 merge stages (`A`–`AB`, 273 upstream
+commits from `51b2562cd` to `442cadfdc`, past `v1.1.1-dev`) across all 8 branches (`vk-sparse-attn`, `vk-rdna4`,
+`vk-argmax`, `cpu-zen-pdep`, `moe-hot-spare`, `moe-predictor`, `moe-tuning`, `polaris`).
+
+**Upstream integrations & conflict resolutions:**
+- **Adopted upstream fp32 `LIGHTNING_INDEXER` (#33937):** Dropped the fork's custom shader on `vk-sparse-attn`
+  (264/264 supported cases pass on RX 480 with zero non-fp8 CPU fallbacks; `vk-sparse-attn` is now doc-only).
+- **Scheduler separate host weight copies (#33256) & in-place growth (#34398):** Adopted upstream's per-split host
+  copies (replacing the `inkling2_loop` `shared_exps` workaround), updated `overlap` checks to `next->inputs[k].tensor`,
+  and migrated `hv_tensor_overlap` inside `ggml_backend_sched_set_graph_size`.
+- **MoE cache direct I/O (#33698, #34226) & in-graph lookup/fill (#33963):** Integrated cleanly with `hot-spare`;
+  disabled auto direct I/O under `mlock` / `mmap+mlock` (where locked pages shrink `mem_avail`) and made
+  `upload_experts` return `false` when `!reader->ok` so `LLAMA_OFFLOAD_FAST` always runs; dropped upstream's
+  `g.scale_rows` check since fork per-expert scales run in-graph by expert ID.
+- **Vulkan RDNA4 / GCN / fusions (#33651, #33710, #33726, #33784, #34028):** Added `cm1_magic_bias` to RDNA4
+  `l_warptile_mmqid_cm1_int`, guarded `SIGMOID -> SCALE -> DSV4_HC_POST` in `ggml_vk_is_mm_unary_at` + `start_cover`,
+  raised `bias_mask_pattern` hoist `max_extra` from 8 to 64 so `BIAS_MASK` keeps fusing all 48 layers of Inkling 2 Mini
+  after `#33726` moved `bias` expansion before the KV stores, and kept `vk-argmax` `ties` alongside upstream `neg_inf`.
+
+**Verification & acceptance (`182f1aa79` base vs `9bdd3bab1` final):**
+- **`14600KF + RTX 4070 Ti` (`moe-check.sh`):** `ctest -L moe` **89/89** (1 skipped), `test-backend-ops`
+  **26,538/26,538**, `ops-no-fp16`, `cpu-fusions`, `predictor-files` (7/7), `predictor-tools`, `py-compile`, `py-types`,
+  `tuner-mock`, `tuner-server`, `canary-mode`, `docs` all **PASS**; `ctest -LE moe` 76/78 (only known non-fork
+  `test-quant-type-selection` and `test-conversion-fp8`). Updated `moe-check.sh` `ops-sparse` to ignore Vulkan-unsupported
+  `type_K=f8_e4m3`.
+- **`1920X + R9700`, `1920X + RX 480`, `1920X + RX Vega 56` (`test-backend-ops` & `test-vulkan-norm-order`):**
+  **26,607/26,607** ops pass on all three cards (plus `1,518/1,518` `MUL_MAT_ID` re-verified on R9700 after the
+  `cm1_magic_bias` fix); `test-vulkan-norm-order` **0/32 differ** on all three cards; `groups` and `splits` (99 splits,
+  49 CPU) identical.
+- **Logit drift (2,048 pos Q4/Q6 on R9700; 1,024 pos IQ4_XS on RX 480 + RX Vega 56):** All rounds (`1, 3, 8, 64, 1024,
+  2048, 1`) within 1× base-vs-base rounding noise (`Q4` mean KL `0.043` vs `0.043`, `Q6` `0.044` vs `0.045`, `RX` `0.038`
+  vs `0.042`). Upstream kernel rounding-order changes (`#31022`, `#33267`, `#33170`, `#33937`) shift strict 0.001 canary
+  logits vs the 2026-12-03 recording; all four canary setups pass `fit`, `hit_rate`, `release`, read-back `checks`
+  (0 bad experts), and timings.
+- **Speed parity (interleaved `base` / `final`):**
+  - `1920X + R9700` Flash-Next Q4 `fill20k`: `641.7 / 636.0 → 642.9 / 656.8 t/s` (**+1.7%**), `after` step `60.2 → 59.4 ms`.
+  - `1920X + R9700` Flash-Next Q6 `fill20k`: `568.0 / 564.2 → 579.5 / 573.5 t/s` (**+1.8%**), `step ms` flat.
+  - `1920X + RX 480 + RX Vega 56` Flash-Next IQ4_XS: prompts `92.9 / 93.7 → 95.1 / 96.2 t/s` (**+2.5%**), decode step
+    `81.82 → 81.70 ms`; canary `step1_ms` **−14.6%**, `after_step1_ms` **−16.2%**.
+  - `1920X + R9700x2` GLM-5.3-Flash UD-Q3_K_XL: `q2k` prompt `142.3 → 142.7 t/s` (**+0.3%**), canary `step1_ms` **−1.8%**.
+  - Inkling 2 Mini (`BIAS_MASK` 48/48 layers fused): R9700 Q4 `pp512` `2106 → 2099 t/s`, Q8_0 `2321 → 2316 t/s`; RX 480
+    Q8_0 hot-spare `66.79 / 66.85 → 66.85 ms/tok` (bit-identical hash `8a2fa908`).
+
 ## 2026-12-04: Draft Kit v2 cumulative-survival exit
 
 `polaris` `2a34d9fa7` → `759c7f146` (`draftkit-v2` `ded45394a`, plus this docs commit). Upgrades DSpark's learned exit
