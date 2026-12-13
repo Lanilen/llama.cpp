@@ -11,6 +11,11 @@ tiles in fp32 (`vec4`) instead of fp16, so it only needs 16-bit storage. The var
 
 Nothing else changes, and the branch adds no options or environment variables.
 
+**Both ops are upstream's now.** Upstream added `top_k_mask.comp` without fp16 arithmetic (`ae93877c8`, 2026-11-13) and
+subsequently added fp32 `LIGHTNING_INDEXER` support for devices without fp16 (`88405c1af`, #33937, 2026-12-10, using a
+1D `k_tile` layout). Both custom shaders were dropped in favor of upstream's, so this branch carries zero code diff vs
+`master` (historical notes and measurements below).
+
 **`GGML_OP_TOP_K_MASK` is upstream's now.** The branch had a `top_k_mask.comp` shader of its own until upstream added
 one (`ae93877c8`, 2026-11-13), which also needs no fp16 arithmetic and runs on every Vulkan GPU. The branch's went.
 On an RX 480 the two take the same time (`test-backend-ops perf -o TOP_K_MASK`): within 0.2% for a 2048-token
