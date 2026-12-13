@@ -2189,7 +2189,7 @@ struct llama_moe_cache::impl {
                     const size_t deferred = newly_pinned > dropped ? newly_pinned - dropped : 0;
                     mem_avail = mem_after > deferred ? mem_after - deferred : 0;
                 }
-                const bool use_mlock = model.params.load_mode == LLAMA_LOAD_MODE_MLOCK || model.params.load_mode == LLAMA_LOAD_MODE_MMAP_MLOCK;
+                const bool use_mlock = model.load_mode() == LLAMA_LOAD_MODE_MLOCK || model.load_mode() == LLAMA_LOAD_MODE_MMAP_MLOCK;
                 bool direct_io = !use_mlock && mem_after > 0 && (double) mapped > 1.2*(double) mem_avail;
                 if (env_direct_io != nullptr && *env_direct_io != '\0') {
                     direct_io = atoi(env_direct_io) != 0;
