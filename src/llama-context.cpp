@@ -171,6 +171,12 @@ static const llm_fused_op_probe llm_fused_op_top_k_mask_probe = {
     /*.n_tokens_per_seq =*/ 1,
 };
 
+static const llm_fused_op_probe llm_fused_op_conv_2d_dw_probe = {
+    /*.op               =*/ LLM_FUSED_OP_CONV_2D_DW,
+    /*.name             =*/ "direct depthwise conv",
+    /*.n_tokens_per_seq =*/ 1,
+};
+
 llama_context::llama_context(
         const llama_model & model,
               llama_context_params params) :
@@ -330,6 +336,10 @@ llama_context::llama_context(
     cparams.fused_top_k_mask = true;
     cparams.auto_ftkm        = hparams.indexer_top_k > 0;
 
+    // only the PLE conv uses it, skip the probe for the other models
+    cparams.fused_conv_2d_dw = true;
+    cparams.auto_fcdw        = hparams.ple_conv_kernel > 0;
+
     // with causal attention, the batch size is limited by the context size
     cparams.n_batch = cparams.causal_attn ? std::min(cparams.n_ctx, params.n_batch) : params.n_batch;
 
@@ -378,7 +388,9 @@ llama_context::llama_context(
 
         const char * LLAMA_KV_ROWS_DISABLE = getenv("LLAMA_KV_ROWS_DISABLE");
         if (!LLAMA_KV_ROWS_DISABLE) {
-            cparams.auto_fkvr = cparams.kv_unified;
+            // a unified cache attends to the cells of each sequence only
+            // the k-pool (QSA) selection attends through row lists whenever the cache has a single stream
+            cparams.auto_fkvr = cparams.kv_unified || (hparams.indexer_kpool > 0 && cparams.n_seq_max == 1);
         } else {
             LLAMA_LOG_INFO("%s: LLAMA_KV_ROWS_DISABLE set, disabling kv_rows\n", __func__);
             cparams.auto_fkvr = false;
@@ -731,7 +743,7 @@ llama_context::~llama_context() {
     loop_phase_slots.clear();
     loop_recr_snap.clear();
 
-    // the MoE cache waits for its uploads on the backends, which are freed before the members declared after them
+    // the MoE cache waits for its uploads on the backends and reads its counters from the devices
     moe_cache.reset();
 
     // when training, ggml_opt allocates extra buffers through the scheduler, so the sizes no longer match the expectation
@@ -828,6 +840,11 @@ void llama_context::resolve_fused_ops(const llama_memory_context_i * mctx, uint3
         LLAMA_LOG_INFO("%s: resolving fused top-k mask support:\n", func);
         resolve(llm_fused_op_top_k_mask_probe, cparams.fused_top_k_mask);
         cparams.auto_ftkm = false;
+    }
+
+    if (cparams.auto_fcdw) {
+        resolve(llm_fused_op_conv_2d_dw_probe, cparams.fused_conv_2d_dw);
+        cparams.auto_fcdw = false;
     }
 }
 
@@ -3040,7 +3057,7 @@ int llama_context::encode(const llama_batch_ext & batch_inp) {
     }
 
     // TODO: hacky solution
-    if (model.arch == LLM_ARCH_T5 && t_embd) {
+    if ((model.arch == LLM_ARCH_T5 || model.arch == LLM_ARCH_COHERE_ASR_V2) && t_embd) {
         //cross.t_embd = t_embd;
 
         synchronize();
@@ -3269,7 +3286,11 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
         }
     }
 
-    GGML_ASSERT(n_tokens_all <= cparams.n_batch);
+    if (n_tokens_all > cparams.n_batch) {
+        LLAMA_LOG_ERROR("%s: n_tokens = %u exceeds n_batch = %u\n",
+                __func__, n_tokens_all, cparams.n_batch);
+        return -1;
+    }
 
     if (llm_graph_pools_spans(cparams) && balloc->get_n_spans() > LLAMA_MAX_POOL_SPANS) {
         LLAMA_LOG_ERROR("%s: too many spans to pool, n_spans = %u > %d\n", __func__, balloc->get_n_spans(), LLAMA_MAX_POOL_SPANS);
@@ -3283,7 +3304,11 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
         return -1;
     }
 
-    GGML_ASSERT((cparams.causal_attn || cparams.n_ubatch >= n_tokens_all) && "non-causal attention requires n_ubatch >= n_tokens");
+    if (!cparams.causal_attn && n_tokens_all > cparams.n_ubatch) {
+        LLAMA_LOG_ERROR("%s: non-causal attention requires n_ubatch >= n_tokens (n_ubatch = %u, n_tokens = %u)\n",
+                __func__, cparams.n_ubatch, n_tokens_all);
+        return -1;
+    }
 
     // TODO: this clear of the buffer can easily be forgotten - need something better
     // sync first so any in-flight async copies into embd_seq complete before it is freed
@@ -3821,7 +3846,7 @@ uint32_t llama_context::output_reserve(int32_t n_outputs) {
     bool has_embd_nextn = cparams.embeddings_nextn;
 
     // TODO: hacky enc-dec support
-    if (model.arch == LLM_ARCH_T5) {
+    if (model.arch == LLM_ARCH_T5 || model.arch == LLM_ARCH_COHERE_ASR_V2) {
         has_logits = true;
         has_embd   = true;
     }
@@ -4373,25 +4398,9 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
         return false;
     }
 
-    // Later loop passes can select different experts from the same device copy.
-    // TODO: copy only the experts needed by each pass (see #32807 and #32809).
-    // Only the expert tensors that several layers run are left to the whole copy: the layers that run once keep the
-    // copy of their selected experts (and LLAMA_OFFLOAD_FAST's staging uploads).
-    if (lctx->model.arch == LLM_ARCH_INKLING2_LOOP) {
-        if (!lctx->shared_exps_init) {
-            std::unordered_map<const ggml_tensor *, int> n_runs;
-            for (const auto & layer : lctx->model.layers) {
-                for (const ggml_tensor * t : { layer.ffn_gate_exps, layer.ffn_up_exps, layer.ffn_down_exps, layer.ffn_gate_up_exps }) {
-                    if (t != nullptr && ++n_runs[t] == 2) {
-                        lctx->shared_exps.insert(t);
-                    }
-                }
-            }
-            lctx->shared_exps_init = true;
-        }
-        if (lctx->shared_exps.count(src) > 0) {
-            return false;
-        }
+    // with n_copies > 1, the scheduler shares one device copy across splits, so later passes would miss experts
+    if (ggml_backend_sched_get_n_copies(lctx->sched_active()) > 1) {
+        return false;
     }
 
     const ggml_tensor * ids = node->src[2];
@@ -4470,7 +4479,9 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
                 continue;
             }
             if (next < e) {
-                upload((const uint8_t *) src->data + next*expert_size, next*expert_size, (e - next)*expert_size);
+                if (!lctx->moe_cache->upload_experts(src, dst, next*expert_size, (e - next)*expert_size)) {
+                    upload((const uint8_t *) src->data + next*expert_size, next*expert_size, (e - next)*expert_size);
+                }
                 cst.bytes += copy_stats ? (e - next)*expert_size : 0;
                 cst.calls += copy_stats;
             }
@@ -4483,7 +4494,9 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
         const size_t padding = last < n_expert - 1 ? std::min<size_t>(expert_size, 512) : 0;
         const size_t size    = (last + 1 - next)*expert_size + padding;
         if (size > 0) {
-            upload((const uint8_t *) src->data + offset, offset, size);
+            if (!(lctx->moe_cache && lctx->moe_cache->upload_experts(src, dst, offset, size))) {
+                upload((const uint8_t *) src->data + offset, offset, size);
+            }
             cst.bytes += copy_stats ? size : 0;
             cst.calls += copy_stats;
         }
@@ -4492,6 +4505,9 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
     }
     if (any_fast) {
         lctx->moe_cache->offload_finish(backend);
+    }
+    if (lctx->moe_cache) {
+        lctx->moe_cache->flush_uploads(backend);
     }
     if (copy_stats) {
         cst.us += ggml_time_us() - t_copy_start_us;
