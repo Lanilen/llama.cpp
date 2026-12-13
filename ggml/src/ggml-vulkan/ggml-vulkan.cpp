@@ -2400,7 +2400,7 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
         if (device->architecture == AMD_RDNA4) {
             // MUL_MAT_ID's large tile, which RDNA4 uses (see mul_mat_id_l), at 64 x 128: with the medium 128 x 64 above it made
             // the expert matmuls of 8192 tokens 5-16% faster than with the old medium alone (fn-tile3)
-            l_warptile_mmqid_cm1_int = { cm1_bs( 64, 128),  64, 128, 32, std::min(cm1_sg,  64u), 32, 2, itm, itn, itk, cm1_sg, (uint32_t)device->architecture };
+            l_warptile_mmqid_cm1_int = { cm1_bs( 64, 128),  64, 128, 32, std::min(cm1_sg,  64u), 32, 2, itm, itn, itk, cm1_sg, (uint32_t)device->architecture, cm1_magic_bias };
         }
         m_warptile_mmqid_cm1_int = m_warptile_mmq_cm1_int;
         s_warptile_mmqid_cm1_int = s_warptile_mmq_cm1_int;
@@ -18761,7 +18761,8 @@ void ggml_vk_graph_optimize(ggml_backend_t backend, struct ggml_cgraph * graph, 
     static const bool no_hoist = getenv("GGML_VK_DISABLE_BIAS_MASK_HOIST") != nullptr;
     if (!no_hoist) {
         const int len = (int) bias_mask_pattern.size();
-        const int max_extra = 8;
+        // upstream #33726 expands the rel-bias SUB before the KV stores, so Q/K/V prep and KV writes land between SUB and PERMUTE
+        const int max_extra = 64;
         for (int s = 0; s + len <= graph->n_nodes; ++s) {
             if (graph->nodes[s]->op != GGML_OP_SUB) {
                 continue;
