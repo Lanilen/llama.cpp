@@ -2069,7 +2069,8 @@ struct llama_moe_cache::impl {
                     const size_t deferred = newly_pinned > dropped ? newly_pinned - dropped : 0;
                     mem_avail = mem_after > deferred ? mem_after - deferred : 0;
                 }
-                bool direct_io = mem_after > 0 && (double) mapped > 1.2*(double) mem_avail;
+                const bool use_mlock = model.params.load_mode == LLAMA_LOAD_MODE_MLOCK || model.params.load_mode == LLAMA_LOAD_MODE_MMAP_MLOCK;
+                bool direct_io = !use_mlock && mem_after > 0 && (double) mapped > 1.2*(double) mem_avail;
                 if (env_direct_io != nullptr && *env_direct_io != '\0') {
                     direct_io = atoi(env_direct_io) != 0;
                 }
@@ -4720,7 +4721,7 @@ void llama_moe_cache::offload_finish(ggml_backend_t backend) {
 }
 
 bool llama_moe_cache::upload_experts(const ggml_tensor * w, ggml_tensor * dst, size_t offset, size_t size) {
-    if (!pimpl->reader || pimpl->pins.has(w)) {
+    if (!pimpl->reader || !pimpl->reader->ok || pimpl->pins.has(w)) {
         return false;
     }
     pimpl->uploads.push_back({ dst, offset, (const uint8_t *) w->data + offset, size });
