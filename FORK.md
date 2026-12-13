@@ -859,8 +859,8 @@ What it shows, in the order IQ4_XS on the RX 480s, then Q4 and Q6 on the R9700:
 
 ## The fork and upstream
 
-The fork follows upstream by merges, never rebases; every branch is at upstream `51b2562cd` (2026-12-02), past
-upstream's `v1.1.0-dev`. The rule for a conflict: where upstream has its own version of something the fork built and it
+The fork follows upstream by merges, never rebases; every branch is at upstream `442cadfdc` (2026-12-12), past
+upstream's `v1.1.1-dev`. The rule for a conflict: where upstream has its own version of something the fork built and it
 performs about as well in general, upstream's version stays and ours goes; ours stays only where it measures better on
 the real workload.
 
@@ -935,6 +935,19 @@ the real workload.
   trailing scale fusion.
 - **`qwen4exp` PLE conv via `IM2COL + MUL_MAT`** (#33380): kept upstream (25 fewer nodes per graph; full 2048-position
   logit drift matches base-vs-base noise on the R9700 and RX480x2; canary references re-recorded).
+- **Vulkan fp32 `LIGHTNING_INDEXER` without fp16** (#33937): upstream's 1D `k_tile` shader runs on Polaris and passes
+  264/264 supported cases on an RX 480 with zero CPU fallbacks; adopted in place of the fork's custom shader
+  (`vk-sparse-attn` now carries zero code diff vs `master`).
+- **Separate host weight copies per split** (#33256) and **in-place scheduler growth** (#34398): adopted upstream,
+  dropping the fork's `inkling2_loop` `shared_exps` copy workaround while preserving `hv_tensor_overlap` across
+  scheduler growth and `sched_active()` for `LLAMA_GRAPH_CACHE`.
+- **MoE cache direct I/O** (#33698) and **in-graph cache lookup/fill** (#33963): taken for `lru` mode; auto direct I/O
+  stays off under `--load-mode mmap+mlock` / `mlock` (and falls back to `LLAMA_OFFLOAD_FAST` if a read fails), and
+  in-graph device state skips `hot-spare` mode and drops upstream's `scale_rows` guard (fork scales run in-graph by
+  expert ID).
+- **RDNA3/4 `cm1` MMQ magic bias** (#33651) and **Inkling 2 rel-bias expansion** (#33726): passed `cm1_magic_bias` to
+  the RDNA4 `MUL_MAT_ID` large tile (`l_warptile_mmqid_cm1_int`) and raised the `bias_mask_pattern` hoist span to 64
+  nodes so Vulkan's 48-layer `BIAS_MASK` fusion keeps firing alongside upstream's partial-offload ordering.
 
 Every upstream merge and every landing, with what it changed and the measurements that accepted it, is in
 [polaris-changelog.md](polaris-changelog.md).
