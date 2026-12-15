@@ -2890,6 +2890,20 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_env("LLAMA_ARG_MOE_CACHE_PREDICTOR_DEVICE"));
     add_opt(common_arg(
+        {"--pantheon"}, "FNAME",
+        "Pantheon + Delphi metacognitive supervision sidecar GGUF (general.architecture = pantheon)",
+        [](common_params & params, const std::string & value) {
+            params.pantheon_path = value;
+        }
+    ).set_env("LLAMA_ARG_PANTHEON"));
+    add_opt(common_arg(
+        {"--pantheon-effort"}, "LEVEL",
+        "Pantheon Delphi thinking-effort level: off, low, medium (default), high",
+        [](common_params & params, const std::string & value) {
+            params.pantheon_effort = value;
+        }
+    ).set_env("LLAMA_ARG_PANTHEON_EFFORT"));
+    add_opt(common_arg(
         {"--moe-cache-predictor-start"}, "FNAME",
         "with --moe-cache-predictor: a start predictor file (role start) that predicts from the counts and the turn's "
         "text (the mean of the model's token embeddings) before a turn's prompt runs, so its experts upload while the "
@@ -3159,6 +3173,48 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
         // we define this arg on both COMMON and EXPORT_LORA, so when showing help message of export-lora, it will be categorized as "example-specific" arg
     ).set_examples({LLAMA_EXAMPLE_COMMON, LLAMA_EXAMPLE_EXPORT_LORA}));
+    add_opt(common_arg(
+        {"--loop-adapter"}, "FNAME",
+        "path to recurrent-loop GGUF sidecar (WorkspaceEntry, Mixers, PassLoRA, CodaLoRA, SkipGate, HaltingHead)",
+        [](common_params & params, const std::string & value) {
+            params.loop_adapter_path = value;
+        }
+    ));
+    add_opt(common_arg(
+        {"--loop-passes"}, "N",
+        string_format("max recurrent passes T for --loop-adapter (< 0 uses sidecar t_max, default: %d)", params.loop_passes),
+        [](common_params & params, int value) {
+            params.loop_passes = value;
+        }
+    ));
+    add_opt(common_arg(
+        {"--loop-halt-thr"}, "F",
+        string_format("HaltingHead early-exit threshold for --loop-adapter (<= 0 disables, default: %.2f)", params.loop_halt_thr),
+        [](common_params & params, const std::string & value) {
+            params.loop_halt_thr = std::stof(value);
+        }
+    ));
+    add_opt(common_arg(
+        {"--loop-skip-thr-think"}, "F",
+        string_format("SkipGate threshold inside <think> for --loop-adapter (<= 0 disables, default: %.2f)", params.loop_skip_thr_think),
+        [](common_params & params, const std::string & value) {
+            params.loop_skip_thr_think = std::stof(value);
+        }
+    ));
+    add_opt(common_arg(
+        {"--loop-skip-thr-answer"}, "F",
+        string_format("SkipGate threshold outside <think> for --loop-adapter (<= 0 disables, default: %.2f)", params.loop_skip_thr_answer),
+        [](common_params & params, const std::string & value) {
+            params.loop_skip_thr_answer = std::stof(value);
+        }
+    ));
+    add_opt(common_arg(
+        {"--loop-omega"}, "F",
+        string_format("LoopCD readout nudge inside <think> for --loop-adapter (default: %.2f)", params.loop_omega),
+        [](common_params & params, const std::string & value) {
+            params.loop_omega = std::stof(value);
+        }
+    ));
     add_opt(common_arg(
         {"--control-vector"}, "FNAME",
         "add a control vector\nnote: use comma-separated values to add multiple control vectors",

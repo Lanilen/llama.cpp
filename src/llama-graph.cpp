@@ -1624,6 +1624,8 @@ void llm_graph_result::reset() {
     t_embd_pooled = nullptr;
     t_embd_span   = nullptr;
     t_h_nextn     = nullptr;
+    t_loop_anchor = nullptr;
+    t_loop_m_prev = nullptr;
 
     t_layer_inp.resize(LLAMA_MAX_LAYERS + 1);
     std::fill(t_layer_inp.begin(), t_layer_inp.end(), nullptr);
@@ -1685,8 +1687,12 @@ void llm_graph_result::set_outputs(const llm_graph_params & params) {
     }
     {
         const auto & embeddings_layer_inp = params.cparams.embeddings_layer_inp;
+        const bool is_loop_split = params.loop != nullptr && params.loop_state.phase != LLAMA_LOOP_PHASE_FULL;
         for (size_t il = 0; il < embeddings_layer_inp.size() && !params.cparams.embeddings_layer_inp_dev; ++il) {
             if (embeddings_layer_inp[il]) {
+                if (is_loop_split && t_layer_inp[il] == nullptr) {
+                    continue;
+                }
                 GGML_ASSERT(t_layer_inp[il] != nullptr && "layer input tensor is null");
                 ggml_set_output(t_layer_inp[il]);
             }
@@ -1814,6 +1820,8 @@ llm_graph_context::llm_graph_context(const llm_graph_params & params) :
     mctx             (params.mctx),
     cross            (params.cross),
     moe_cache        (params.moe_cache),
+    loop             (params.loop),
+    loop_state       (params.loop_state),
     hdmd             (model.hdmd.rot.empty() ? nullptr : &model.hdmd),
     layer_inp_dev    (params.layer_inp_dev),
     layer_inp_src    (params.layer_inp_src),
@@ -1953,6 +1961,10 @@ ggml_tensor * llm_graph_context::build_lora_mm(
         res = ggml_add(ctx0, res, ab_cur);
     }
 
+    if (loop != nullptr) {
+        res = loop->build_lora_delta(ctx0, w, cur, res, loop_state);
+    }
+
     return res;
 }
 
@@ -2065,6 +2077,10 @@ ggml_tensor * llm_graph_context::build_lora_mm_id(
 
         ab_cur = ggml_scale(ctx0, ab_cur, scale);
         res = ggml_add(ctx0, res, ab_cur);
+    }
+
+    if (loop != nullptr) {
+        res = loop->build_lora_delta(ctx0, w, cur, res, loop_state);
     }
 
     return res;

@@ -473,6 +473,9 @@ get_filename_component(TEST_TARGET test-c.c NAME_WE)
 add_executable(${TEST_TARGET} test-c.c)
 target_link_libraries(${TEST_TARGET} PRIVATE llama)
 
+llama_build_and_test(test-recurrent-loop.cpp LABEL "behavior" LINK llama)
+target_include_directories(test-recurrent-loop PRIVATE ${CMAKE_SOURCE_DIR}/src)
+
 if (NOT LLAMA_USE_SYSTEM_GGML)
     # Needs non-public ggml-impl.h
     llama_build_and_test(test-gguf.cpp  LABEL behavior  LINK ggml)
@@ -482,6 +485,8 @@ if (NOT LLAMA_USE_SYSTEM_GGML)
 endif()
 
 llama_build(test-export-graph-ops.cpp)
+llama_build_and_test(test-pantheon.cpp LABEL "behavior" LINK llama)
+target_include_directories(test-pantheon PRIVATE ${CMAKE_SOURCE_DIR}/src)
 if (TARGET gguf-model-data)
     target_link_libraries(test-export-graph-ops PRIVATE gguf-model-data)
     target_compile_definitions(test-export-graph-ops PRIVATE LLAMA_HF_FETCH)

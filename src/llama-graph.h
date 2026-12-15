@@ -4,6 +4,7 @@
 #include "llama-batch.h"
 #include "llama-hparams.h"
 #include "llama-adapter.h"
+#include "llama-loop.h"
 
 #include <cstdint>
 #include <cstdlib>
@@ -924,6 +925,9 @@ struct llm_graph_params {
 
     llm_graph_result * res;
 
+    const llama_loop *    loop       = nullptr;
+    llama_loop_exec_state loop_state = {};
+
     // return true if the "other" params would result in a graph with the same topology as with the current params
     //   having the same topology allows us to reuse the graph in some cases
     bool allow_reuse(const llm_graph_params & other) const {
@@ -1009,7 +1013,12 @@ struct llm_graph_params {
             gtype == other.gtype &&
             cvec  == other.cvec  &&
             loras == other.loras &&
-            cross == other.cross;
+            cross == other.cross &&
+            loop  == other.loop  &&
+            loop_state.phase   == other.loop_state.phase &&
+            loop_state.pi      == other.loop_state.pi    &&
+            loop_state.ri      == other.loop_state.ri    &&
+            loop_state.coda_on == other.loop_state.coda_on;
     }
 };
 
@@ -1077,6 +1086,8 @@ public:
     ggml_tensor * t_embd_pooled = nullptr;
     ggml_tensor * t_embd_span   = nullptr; // [n_embd_out or 1, n_pooled], one row per span
     ggml_tensor * t_h_nextn     = nullptr; // [n_embd, n_outputs] hidden state before final output norm
+    ggml_tensor * t_loop_anchor = nullptr; // [n_embd, n_tokens] recurrent-loop anchor input
+    ggml_tensor * t_loop_m_prev = nullptr; // [n_embd, n_tokens] recurrent-loop m_prev input
 
     std::vector<ggml_tensor *> t_layer_inp;
     std::vector<ggml_tensor *> t_moe_hidden; // the newest token's row of t_layer_inp, for the MoE predictor (cparams.moe_hidden_inp)
@@ -1187,6 +1198,8 @@ struct llm_graph_context {
     const llama_memory_context_i * mctx;
     const llama_cross            * cross;
     const llama_moe_cache        * moe_cache;
+    const llama_loop             * loop;
+    llama_loop_exec_state          loop_state;
 
     // tensors that read the MoE input but not its output (a shared expert, say), set before build_moe_ffn: with the
     // hot spare the GPU computes them in the cache branch, while the CPU computes the misses, rather than after them

@@ -27,9 +27,11 @@ set(LLAMA_CORE_SOURCES
     llama-kv-cache-dsa-iswa.cpp
     llama-kv-cache-msa.cpp
     llama-kv-cache-dsv4.cpp
+    llama-loop.cpp
     llama-memory.cpp
     llama-moe-cache.cpp
     llama-moe-predictor.cpp
+    llama-pantheon.cpp
     llama-memory-hybrid.cpp
     llama-memory-hybrid-iswa.cpp
     llama-memory-hybrid-idx.cpp
@@ -73,6 +75,21 @@ target_compile_features   (llama PRIVATE cxx_std_17) # don't bump
 
 find_package(Threads REQUIRED)
 target_link_libraries(llama PUBLIC ggml PRIVATE Threads::Threads)
+
+# Enable native SIMD (AVX2 + F16C + FMA) and OpenMP for L3-resident Pantheon matvecs
+if (NOT MSVC)
+    if (GGML_NATIVE)
+        set_source_files_properties(llama-pantheon.cpp PROPERTIES COMPILE_OPTIONS "-march=native")
+    elseif (CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64)$" AND GGML_AVX2 AND GGML_F16C)
+        set_source_files_properties(llama-pantheon.cpp PROPERTIES COMPILE_OPTIONS "-mavx2;-mf16c;-mfma")
+    endif()
+endif()
+if (GGML_OPENMP)
+    find_package(OpenMP)
+    if (OpenMP_CXX_FOUND)
+        target_link_libraries(llama PRIVATE OpenMP::OpenMP_CXX)
+    endif()
+endif()
 
 if (BUILD_SHARED_LIBS)
     set_target_properties(llama PROPERTIES POSITION_INDEPENDENT_CODE ON)

@@ -587,6 +587,13 @@ struct common_params {
     bool lora_init_without_apply = false; // only load lora to memory, but do not apply it to ctx (user can manually apply lora later using llama_adapter_lora_apply)
     std::vector<common_adapter_lora_info> lora_adapters; // lora adapter path with user defined scale
 
+    std::string loop_adapter_path;          // path to recurrent-loop GGUF sidecar (general.architecture = "recurrent-loop")
+    int32_t     loop_passes           = -1; // override max recurrent passes T (< 0 uses sidecar t_max)
+    float       loop_halt_thr         = 0.92f; // HaltingHead early-exit threshold (<= 0 disables)
+    float       loop_skip_thr_think   = 0.95f; // SkipGate threshold inside <think> (<= 0 disables; 9B state-guarded ~0.99)
+    float       loop_skip_thr_answer  = 0.95f; // SkipGate threshold outside <think> (<= 0 disables; 9B state-guarded ~0.85)
+    float       loop_omega            = 0.0f;  // LoopCD readout nudge inside <think>
+
     std::vector<common_control_vector_load_info> control_vectors; // control vector with user defined scale
 
     int32_t verbosity                  = 3;  // LOG_LEVEL_INFO
@@ -666,6 +673,10 @@ struct common_params {
     float   moe_cache_predictor_answer_gain = -1.0f; // an answer's start only makes the swaps that bring this many more predicted selections, 0 = all, < 0 = LLAMA_MOE_PREDICTOR_ANSWER_GAIN or 0
     int32_t moe_cache_jit = 0;              // hot spare mode: ubatches above 32 tokens upload the missing experts this many tokens select, per layer, 0 = none
     float moe_cache_cpu_share = 0.0f; // lru mode: share of the MoE cache misses computed on the CPU instead of uploaded
+
+    // Pantheon + Delphi metacognitive supervision sidecar (general.architecture = "pantheon")
+    std::string pantheon_path;            // path to Pantheon + Delphi GGUF sidecar
+    std::string pantheon_effort = "medium"; // off | low | medium | high
 
     common_conversation_mode conversation_mode = COMMON_CONVERSATION_MODE_AUTO;
 

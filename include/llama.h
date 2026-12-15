@@ -811,6 +811,27 @@ extern "C" {
                          int32_t   il_start,
                          int32_t   il_end);
 
+    // Load and attach a recurrent-depth loop GGUF sidecar (general.architecture = "recurrent-loop") to `ctx`.
+    LLAMA_API bool llama_loop_load(struct llama_context * ctx, const char * path);
+
+    // Configure recurrent-depth loop runtime thresholds (T < 0 uses sidecar t_max; <= 0 disables gate).
+    LLAMA_API void llama_loop_set_config(
+            struct llama_context * ctx,
+                         int32_t   T,
+                           float   halt_thr,
+                           float   skip_thr_think,
+                           float   skip_thr_answer,
+                           float   omega);
+
+    // Inform the context whether the next decode token is inside <think> (selects skip_thr_think and LoopCD).
+    LLAMA_API void llama_loop_set_in_think(struct llama_context * ctx, bool in_think);
+
+    // Telemetry from the most recent single-token recurrent-loop decode step.
+    LLAMA_API int32_t llama_loop_last_passes(const struct llama_context * ctx);
+    LLAMA_API bool    llama_loop_last_skipped(const struct llama_context * ctx);
+    LLAMA_API float   llama_loop_last_halt_prob(const struct llama_context * ctx);
+    LLAMA_API float   llama_loop_last_step_norm(const struct llama_context * ctx);
+
     //
     // Memory
     //
@@ -884,6 +905,53 @@ extern "C" {
 
     // Check if the memory supports shifting
     LLAMA_API bool llama_memory_can_shift(llama_memory_t mem);
+
+    //
+    // Recurrent / hybrid state snapshot, dynamics features, and gated rewind (Pantheon sidecar)
+    //
+
+    struct llama_recr_snap;
+
+    // Number of recurrent (GDN / SSM) layers in the context memory (0 for pure-KV models).
+    LLAMA_API int32_t llama_recr_n_layers(const struct llama_context * ctx);
+
+    // Number of recurrent heads per linear layer (0 for pure-KV models).
+    LLAMA_API int32_t llama_recr_n_heads(const struct llama_context * ctx);
+
+    // Capture a host snapshot of recurrent conv (r_l) and matrix (s_l) state for `seq_id`.
+    // Returns nullptr for pure-KV models or if `seq_id` has no active recurrent cell.
+    LLAMA_API struct llama_recr_snap * llama_recr_snap_capture(
+            struct llama_context * ctx,
+                    llama_seq_id   seq_id);
+
+    LLAMA_API void llama_recr_snap_free(struct llama_recr_snap * snap);
+
+    // Rewind `seq_id` KV cache to positions `[0, target_pos_end)` and (for hybrid/recurrent models)
+    // restore conv state strictly to `snap_t0` while transplanting a per-head gated, optional
+    // Frobenius-norm-preserved blend of matrix state `(1 - alpha) * S(t0) + alpha * S(t2)`.
+    // If `snap_t2` is nullptr, performs a hard restore to `snap_t0`.
+    LLAMA_API bool llama_recr_rewind_blend(
+                  struct llama_context * ctx,
+                          llama_seq_id   seq_id,
+                             llama_pos   target_pos_end,
+            const struct llama_recr_snap * snap_t0,
+            const struct llama_recr_snap * snap_t2,
+                           const float * per_head_alpha,
+                               int32_t   n_alphas,
+                                 float   default_alpha,
+                                  bool   norm_preserve);
+
+    // Extract 4 * N_linear float32 recurrent dynamics features per linear layer:
+    // [log1p(norm), rel_drift_from_t0, 1 - cos_sim(t, t0), step_write_shock].
+    // If `prev_s_inout` is non-null, it is updated in-place to the current matrix state for the next step.
+    // Returns number of floats written (0 for pure-KV models).
+    LLAMA_API int32_t llama_recr_state_features(
+                  struct llama_context * ctx,
+                          llama_seq_id   seq_id,
+            const struct llama_recr_snap * snap_t0,
+                 struct llama_recr_snap ** prev_s_inout,
+                                 float * out_feat,
+                               int32_t   max_feat);
 
     //
     // State / sessions
