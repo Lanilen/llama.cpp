@@ -142,11 +142,11 @@ public:
     static doomloop_match detect_tail_doomloop(
             const std::vector<llama_token> & gen_ids,
             int32_t floor_idx        = 0,
-            int32_t kmer_len         = 12,
-            int32_t window           = 2048,
-            int32_t min_kmer_repeats = 4,
+            int32_t kmer_len         = 16,
+            int32_t window           = 4096,
+            int32_t min_kmer_repeats = 12,
             int32_t min_span         = 48,
-            float   sat_ratio        = 0.45f);
+            float   sat_ratio        = 0.30f);
 
 private:
     llama_pantheon();
@@ -197,11 +197,11 @@ struct llama_pantheon_gen_config {
     float                       onset_thr                = -1.0f; // >=0 overrides onset trigger threshold (else GGUF/0.65 default)
     // Thanatos tail k-mer doomloop catcher (hard truncate + escalating high-entropy steering phrases + high-temp burst, close </think> after max escapes)
     bool                        doom_catch               = false;
-    int32_t                     doom_kmer_len            = 12;
-    int32_t                     doom_window              = 2048;
-    int32_t                     doom_kmer_repeats        = 4;
+    int32_t                     doom_kmer_len            = 16;
+    int32_t                     doom_window              = 4096;
+    int32_t                     doom_kmer_repeats        = 12;
     int32_t                     doom_min_span            = 48;
-    float                       doom_sat_ratio           = 0.45f;
+    float                       doom_sat_ratio           = 0.30f;
     int32_t                     doom_max_escapes         = 3;
     float                       doom_temp                = 0.8f;
     int32_t                     doom_temp_tokens         = 100;
