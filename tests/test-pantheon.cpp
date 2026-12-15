@@ -149,6 +149,39 @@ static void test_doomloop_detector() {
     std::printf("  [PASS] test_doomloop_detector\n");
 }
 
+static void test_thanatos_phrase_resolution() {
+    // 1. Default 3 baked-in distinct phrases when no GGUF and no CLI overrides
+    {
+        auto p = llama_pantheon::resolve_thanatos_phrases(nullptr, {}, "", {});
+        CHECK(p.size() == 3);
+        CHECK(p[0] != p[1] && p[1] != p[2] && p[0] != p[2]);
+    }
+    // 2. Partial per-slot override (--thanatos-phrase-2) preserves baked-in slots 1 & 3
+    {
+        auto defs = llama_pantheon::default_thanatos_phrases();
+        auto p = llama_pantheon::resolve_thanatos_phrases(nullptr, {}, "", { "", "CUSTOM_2", "" });
+        CHECK(p.size() == 3);
+        CHECK(p[0] == defs[0]);
+        CHECK(p[1] == "CUSTOM_2");
+        CHECK(p[2] == defs[2]);
+    }
+    // 3. Repeatable --thanatos-phrase overrides full bank, and slot override applies on top
+    {
+        auto p = llama_pantheon::resolve_thanatos_phrases(nullptr, { "A", "B" }, "", { "", "", "C" });
+        CHECK(p.size() == 3);
+        CHECK(p[0] == "A");
+        CHECK(p[1] == "B");
+        CHECK(p[2] == "C");
+    }
+    // 4. Legacy single --doom-phrase override
+    {
+        auto p = llama_pantheon::resolve_thanatos_phrases(nullptr, {}, "LEGACY", {});
+        CHECK(p.size() == 1);
+        CHECK(p[0] == "LEGACY");
+    }
+    std::printf("  [PASS] test_thanatos_phrase_resolution\n");
+}
+
 // Optional exact numerical parity test against PyTorch `pantheon` on a real exported GGUF sidecar.
 // Binary reference layout (little-endian):
 //   int32_t d_model, gdn_dim, n_steps, n_experts
@@ -164,8 +197,14 @@ static void test_gguf_parity(const std::string & gguf_path, const std::string & 
     CHECK(pan != nullptr);
 
     if (ref_path.empty()) {
-        std::printf("  [PASS] loaded GGUF '%s' (experts=%zu, gdn_gates=%zu)\n",
-            gguf_path.c_str(), pan->experts().size(), pan->gdn_alphas().size());
+        std::printf("  [PASS] loaded GGUF '%s' (experts=%zu, gdn_gates=%zu, thanatos_phrases=%zu)\n",
+            gguf_path.c_str(), pan->experts().size(), pan->gdn_alphas().size(), pan->thanatos_phrases().size());
+        if (!pan->thanatos_phrases().empty()) {
+            auto r_def = llama_pantheon::resolve_thanatos_phrases(pan.get(), {}, "", {});
+            CHECK(r_def == pan->thanatos_phrases());
+            auto r_cli = llama_pantheon::resolve_thanatos_phrases(pan.get(), {}, "", { "", "OVERRIDE_2", "" });
+            CHECK(r_cli.size() >= 2 && r_cli[0] == pan->thanatos_phrases()[0] && r_cli[1] == "OVERRIDE_2");
+        }
         return;
     }
 
@@ -241,6 +280,7 @@ int main(int argc, char ** argv) {
     test_gdn_norm_preserved_blend();
     test_lexical_helpers();
     test_doomloop_detector();
+    test_thanatos_phrase_resolution();
 
     std::string gguf_path;
     std::string ref_path;

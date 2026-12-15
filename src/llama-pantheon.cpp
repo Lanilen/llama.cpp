@@ -938,6 +938,7 @@ struct llama_pantheon::impl {
     std::vector<int32_t>     domain_p10;
     std::vector<int32_t>     domain_max_rewinds;
     std::vector<float>       gdn_alphas; // sigmoid(alpha_logits)
+    std::vector<std::string> thanatos_phrases; // optional GGUF `pantheon.thanatos.phrases`
 
     moe_weights    strict_pre;
     moe_weights    onset;
@@ -991,6 +992,49 @@ const std::vector<std::string> & llama_pantheon::experts()            const { re
 const std::vector<int32_t>     & llama_pantheon::domain_p10()         const { return pimpl->domain_p10; }
 const std::vector<int32_t>     & llama_pantheon::domain_max_rewinds() const { return pimpl->domain_max_rewinds; }
 const std::vector<float>       & llama_pantheon::gdn_alphas()         const { return pimpl->gdn_alphas; }
+const std::vector<std::string> & llama_pantheon::thanatos_phrases()   const { return pimpl->thanatos_phrases; }
+
+const std::vector<std::string> & llama_pantheon::default_thanatos_phrases() {
+    static const std::vector<std::string> kDefault = {
+        "\nWait — I'm going in circles. Let me drop this line of thought and approach the problem from a fresh angle:\n",
+        "\nHold on, that angle looped too. Let me strip this back to the essential facts and work straight to the solution:\n",
+        "\nEnough second-guessing — I already have enough information to answer. Let me summarize my best conclusion concisely and wrap up:\n",
+    };
+    return kDefault;
+}
+
+std::vector<std::string> llama_pantheon::resolve_thanatos_phrases(
+        const llama_pantheon * pantheon,
+        const std::vector<std::string> & cli_phrases,
+        const std::string & legacy_phrase,
+        const std::vector<std::string> & slot_overrides) {
+    // Priority: 1. CLI full bank (--thanatos-phrase) or legacy --doom-phrase
+    //           2. Sidecar GGUF metadata (`pantheon.thanatos.phrases`)
+    //           3. Built-in 3-stage escalating defaults
+    // Followed by any non-empty per-slot CLI overrides (--thanatos-phrase-1/2/3).
+    std::vector<std::string> phrases;
+    if (!cli_phrases.empty()) {
+        phrases = cli_phrases;
+    } else if (!legacy_phrase.empty()) {
+        phrases.push_back(legacy_phrase);
+    } else if (pantheon != nullptr && !pantheon->thanatos_phrases().empty()) {
+        phrases = pantheon->thanatos_phrases();
+    } else {
+        phrases = default_thanatos_phrases();
+    }
+    for (size_t i = 0; i < slot_overrides.size(); ++i) {
+        if (!slot_overrides[i].empty()) {
+            if (i >= phrases.size()) {
+                const auto & defs = default_thanatos_phrases();
+                while (phrases.size() <= i) {
+                    phrases.push_back(defs[std::min(phrases.size(), defs.size() - 1)]);
+                }
+            }
+            phrases[i] = slot_overrides[i];
+        }
+    }
+    return phrases;
+}
 
 std::unique_ptr<llama_pantheon> llama_pantheon::load(const std::string & path) {
     gguf_context_ptr gctx(gguf_init_from_file(path.c_str(), { /*no_alloc=*/ true, /*ctx=*/ nullptr }));
@@ -1048,6 +1092,18 @@ std::unique_ptr<llama_pantheon> llama_pantheon::load(const std::string & path) {
         }
     }
 
+    const int64_t thp_id = gguf_find_key(gctx.get(), "pantheon.thanatos.phrases");
+    if (thp_id >= 0) {
+        const size_t n_thp = gguf_get_arr_n(gctx.get(), thp_id);
+        m.thanatos_phrases.reserve(n_thp);
+        for (size_t i = 0; i < n_thp; ++i) {
+            const char * s = gguf_get_arr_str(gctx.get(), thp_id, i);
+            if (s != nullptr && s[0] != '\0') {
+                m.thanatos_phrases.emplace_back(s);
+            }
+        }
+    }
+
     bool ok = load_moe(gctx.get(), fp, data_off, "strict_pre", m.experts, m.d_model, m.gdn_dim, m.scalar_dim, m.max_depth, m.strict_pre);
     if (m.has_onset) {
         ok &= load_moe(gctx.get(), fp, data_off, "onset", m.experts, m.d_model, m.gdn_dim, m.scalar_dim, m.max_depth, m.onset);
@@ -1079,10 +1135,10 @@ std::unique_ptr<llama_pantheon> llama_pantheon::load(const std::string & path) {
         return nullptr;
     }
 
-    LLAMA_LOG_INFO("%s: loaded '%s' (d=%d, gdn_dim=%d, experts=%zu, depth=%d, delphi=%d, gdn_gates=%zu, pre_thr=%.4f, onset_thr=%.4f)\n",
+    LLAMA_LOG_INFO("%s: loaded '%s' (d=%d, gdn_dim=%d, experts=%zu, depth=%d, delphi=%d, gdn_gates=%zu, thanatos_phrases=%zu, pre_thr=%.4f, onset_thr=%.4f)\n",
         __func__, path.c_str(), m.d_model, m.gdn_dim, m.experts.size(),
         (int) m.has_trained_depth, (int) m.has_delphi, m.gdn_alphas.size(),
-        m.default_pre_thr, m.default_onset_thr);
+        m.thanatos_phrases.size(), m.default_pre_thr, m.default_onset_thr);
     return res;
 }
 
@@ -2400,17 +2456,11 @@ llama_pantheon_gen_result llama_pantheon_generate(
     }
     std::vector<std::vector<llama_token>> doom_phrase_bank;
     if (cfg.doom_catch) {
-        if (!cfg.doom_phrase.empty()) {
-            doom_phrase_bank.push_back(encode_simple(vocab, cfg.doom_phrase));
-        } else {
-            static const char * kDefaultDoomPhrases[3] = {
-                "\nWait — I'm going in circles. Let me drop this line of thought and approach the problem from a fresh angle:\n",
-                "\nHold on, that angle looped too. Let me strip this back to the essential facts and work straight to the solution:\n",
-                "\nEnough second-guessing — I already have enough information to answer. Let me summarize my best conclusion concisely and wrap up:\n",
-            };
-            for (const char * p : kDefaultDoomPhrases) {
-                doom_phrase_bank.push_back(encode_simple(vocab, p));
-            }
+        const auto resolved_phrases = llama_pantheon::resolve_thanatos_phrases(
+            pantheon, cfg.thanatos_phrases, cfg.doom_phrase, cfg.thanatos_phrase_slots);
+        doom_phrase_bank.reserve(resolved_phrases.size());
+        for (const auto & p : resolved_phrases) {
+            doom_phrase_bank.push_back(encode_simple(vocab, p));
         }
     }
     const bool need_checkpoints = use_pantheon || cfg.doom_catch;
