@@ -1493,8 +1493,8 @@ llama_pantheon::doomloop_match llama_pantheon::detect_tail_doomloop(
         return res;
     }
 
-    // 1. Exact periodic tail cycle check (P in [4, min(256, avail / 3)]).
-    const int32_t max_p = std::min<int32_t>(256, avail / 3);
+    // 1. Exact periodic tail cycle check (P in [4, min(512, avail / 3)]).
+    const int32_t max_p = std::min<int32_t>(512, avail / 3);
     for (int32_t p = 4; p <= max_p; ++p) {
         int32_t match_len = 0;
         while ((n - 1 - match_len - p) >= start_floor &&
@@ -1548,7 +1548,7 @@ llama_pantheon::doomloop_match llama_pantheon::detect_tail_doomloop(
     std::unordered_map<uint64_t, std::vector<kmer_stat>> table;
     table.reserve((size_t) n_kmers);
 
-    const int32_t tail_proximity = std::max<int32_t>(128, window / 2);
+    const int32_t tail_proximity = std::clamp(window / 4, 128, 512);
     int32_t best_count     = 0;
     int32_t best_first_pos = -1;
 
@@ -1569,7 +1569,9 @@ llama_pantheon::doomloop_match llama_pantheon::detect_tail_doomloop(
             bucket.push_back({ pos, pos, pos, 1 });
             found = &bucket.back();
         }
-        if (found->count >= min_kmer_repeats && (n - (found->last_pos + k)) <= tail_proximity) {
+        if (found->count >= min_kmer_repeats &&
+            (found->last_pos + k - found->first_pos) >= req_span &&
+            (n - (found->last_pos + k)) <= tail_proximity) {
             if (found->count > best_count || (found->count == best_count && (best_first_pos < 0 || found->first_pos < best_first_pos))) {
                 best_count     = found->count;
                 best_first_pos = found->first_pos;
@@ -1586,43 +1588,51 @@ llama_pantheon::doomloop_match llama_pantheon::detect_tail_doomloop(
         return res;
     }
 
-    // 2b. Tail unique k-mer saturation (catches drifting/mutating loops in last 256 tokens).
-    const int32_t sat_win = std::min<int32_t>(avail, 256);
-    if (sat_win >= 160 && sat_ratio > 0.0f && sat_ratio < 1.0f) {
-        const int32_t sat_start   = n - sat_win;
-        const int32_t total_sat   = sat_win - k + 1;
-        int32_t       unique_sat  = 0;
-        int32_t       earliest_rp = -1;
-        std::unordered_map<uint64_t, std::vector<int32_t>> sat_tbl;
-        sat_tbl.reserve((size_t) total_sat);
-        for (int32_t pos = sat_start; pos <= n - k; ++pos) {
-            const uint64_t h = hash_kmer(pos);
-            auto & bucket = sat_tbl[h];
-            int32_t prev_pos = -1;
-            for (int32_t p0 : bucket) {
-                if (eq_kmer(p0, pos)) {
-                    prev_pos = p0;
-                    break;
+    // 2b. Tail unique k-mer saturation (checks 256-tok and 512-tok trailing windows for drifting/mutating loops).
+    if (sat_ratio > 0.0f && sat_ratio < 1.0f) {
+        const int32_t sat_windows[2] = { 256, 512 };
+        for (int32_t target_w : sat_windows) {
+            const int32_t sat_win = std::min<int32_t>(avail, target_w);
+            if (sat_win < 160 || (target_w == 512 && avail < 384)) {
+                continue;
+            }
+            const int32_t sat_start   = n - sat_win;
+            const int32_t total_sat   = sat_win - k + 1;
+            int32_t       unique_sat  = 0;
+            int32_t       earliest_rp = -1;
+            std::unordered_map<uint64_t, std::vector<int32_t>> sat_tbl;
+            sat_tbl.reserve((size_t) total_sat);
+            for (int32_t pos = sat_start; pos <= n - k; ++pos) {
+                const uint64_t h = hash_kmer(pos);
+                auto & bucket = sat_tbl[h];
+                int32_t prev_pos = -1;
+                for (int32_t p0 : bucket) {
+                    if (eq_kmer(p0, pos)) {
+                        prev_pos = p0;
+                        break;
+                    }
+                }
+                if (prev_pos >= 0) {
+                    if (earliest_rp < 0 || prev_pos < earliest_rp) {
+                        earliest_rp = prev_pos;
+                    }
+                } else {
+                    bucket.push_back(pos);
+                    unique_sat += 1;
                 }
             }
-            if (prev_pos >= 0) {
-                if (earliest_rp < 0 || prev_pos < earliest_rp) {
-                    earliest_rp = prev_pos;
-                }
-            } else {
-                bucket.push_back(pos);
-                unique_sat += 1;
+            const float u_ratio = (float) unique_sat / (float) std::max<int32_t>(1, total_sat);
+            if (u_ratio < res.unique_ratio) {
+                res.unique_ratio = u_ratio;
             }
-        }
-        const float u_ratio = (float) unique_sat / (float) std::max<int32_t>(1, total_sat);
-        res.unique_ratio = u_ratio;
-        if (u_ratio < sat_ratio && earliest_rp >= 0) {
-            res.detected       = true;
-            res.period         = 0;
-            res.repeats        = total_sat - unique_sat;
-            res.loop_start_idx = earliest_rp;
-            res.reason         = "kmer_saturation";
-            return res;
+            if (u_ratio < sat_ratio && earliest_rp >= 0) {
+                res.detected       = true;
+                res.period         = 0;
+                res.repeats        = total_sat - unique_sat;
+                res.loop_start_idx = earliest_rp;
+                res.reason         = "kmer_saturation";
+                return res;
+            }
         }
     }
 
@@ -2388,9 +2398,20 @@ llama_pantheon_gen_result llama_pantheon_generate(
     if (cfg.delphi_veto_thr > 0.0f && !cfg.delphi_veto_text.empty()) {
         veto_toks = encode_simple(vocab, cfg.delphi_veto_text);
     }
-    std::vector<llama_token> doom_phrase_toks;
-    if (cfg.doom_catch && !cfg.doom_phrase.empty()) {
-        doom_phrase_toks = encode_simple(vocab, cfg.doom_phrase);
+    std::vector<std::vector<llama_token>> doom_phrase_bank;
+    if (cfg.doom_catch) {
+        if (!cfg.doom_phrase.empty()) {
+            doom_phrase_bank.push_back(encode_simple(vocab, cfg.doom_phrase));
+        } else {
+            static const char * kDefaultDoomPhrases[3] = {
+                "\nWait — I'm going in circles. Let me drop this line of thought and approach the problem from a fresh angle:\n",
+                "\nHold on, that angle looped too. Let me strip this back to the essential facts and work straight to the solution:\n",
+                "\nEnough second-guessing — I already have enough information to answer. Let me summarize my best conclusion concisely and wrap up:\n",
+            };
+            for (const char * p : kDefaultDoomPhrases) {
+                doom_phrase_bank.push_back(encode_simple(vocab, p));
+            }
+        }
     }
     const bool need_checkpoints = use_pantheon || cfg.doom_catch;
 
@@ -2630,8 +2651,10 @@ llama_pantheon_gen_result llama_pantheon_generate(
     int32_t                              max_rw_len       = 0;
     int32_t                              last_rw_gen_idx  = -1;
     float                                last_delphi_prob = -1.0f;
-    int32_t                              doom_floor_idx      = 0;
-    int32_t                              doom_temp_remaining = 0;
+    int32_t                              doom_floor_idx         = 0;
+    int32_t                              doom_temp_remaining    = 0;
+    int32_t                              last_doom_pre_gen_idx  = -1;
+    int32_t                              last_doom_post_gen_idx = -1;
     const bool                           dyn_temp_enabled =
         (use_pantheon && (cfg.rw_temp_mode != LLAMA_PANTHEON_RW_TEMP_OFF || cfg.delphi_veto_temp_bump > 0.0f)) ||
         (cfg.doom_catch && cfg.doom_temp > cfg.temp);
@@ -2649,7 +2672,7 @@ llama_pantheon_gen_result llama_pantheon_generate(
     std::vector<recr_snap_guard> free_gpu_snaps;
     int32_t eff_max_cp = use_gpu_feat ? std::min(cfg.max_checkpoints, 8) : cfg.max_checkpoints;
     if (cfg.doom_catch) {
-        eff_max_cp = std::max<int32_t>(eff_max_cp, 12);
+        eff_max_cp = std::max<int32_t>(eff_max_cp, 16);
     }
 
     // 3. Autoregressive closed-loop generation
@@ -2936,10 +2959,16 @@ llama_pantheon_gen_result llama_pantheon_generate(
             }
             stack.push_back(std::move(cp));
             if ((int32_t) stack.size() > eff_max_cp) {
-                if (stack[1].snap.ptr && stack[1].snap.ptr->on_gpu) {
-                    free_gpu_snaps.push_back(std::move(stack[1].snap));
+                size_t evict_idx = 1; // preserve cp0 prompt boundary
+                if (last_doom_pre_gen_idx >= 0 && last_doom_post_gen_idx >= 0 &&
+                    ((int32_t) gen_ids.size() - last_doom_post_gen_idx) <= 512 &&
+                    stack.size() > 2 && stack[1].gen_idx == last_doom_pre_gen_idx) {
+                    evict_idx = 2; // protect recent pre-escape checkpoint against premature eviction
                 }
-                stack.erase(stack.begin() + 1); // preserve cp0 prompt boundary
+                if (stack[evict_idx].snap.ptr && stack[evict_idx].snap.ptr->on_gpu) {
+                    free_gpu_snaps.push_back(std::move(stack[evict_idx].snap));
+                }
+                stack.erase(stack.begin() + (ptrdiff_t) evict_idx);
             }
         }
 
@@ -2963,6 +2992,17 @@ llama_pantheon_gen_result llama_pantheon_generate(
                 }
                 if (target == nullptr) {
                     target = (stack.size() > 1) ? &stack[1] : &stack[0];
+                }
+                // Avoid stacking escape banners in KV: if the model re-looped within 512 tokens of the
+                // previous escape injection, roll back cleanly to the checkpoint BEFORE that prior banner.
+                if (last_doom_pre_gen_idx >= 0 && last_doom_post_gen_idx >= 0 &&
+                    (dm.loop_start_idx - last_doom_post_gen_idx) <= 512) {
+                    for (int32_t i = (int32_t) stack.size() - 1; i >= 0; --i) {
+                        if (stack[(size_t) i].gen_idx == last_doom_pre_gen_idx) {
+                            target = &stack[(size_t) i];
+                            break;
+                        }
+                    }
                 }
 
                 // Hard truncate: KV cache truncated to target->abs_seq_len and GDN/conv hard-restored (alpha=0.0, zero carryover).
@@ -3053,17 +3093,24 @@ llama_pantheon_gen_result llama_pantheon_generate(
                     };
 
                     if (res.n_doom_escapes < cfg.doom_max_escapes) {
-                        // Escape 1..max_escapes: inject high-entropy steering phrase + high-temp burst
+                        // Escape 1..max_escapes: inject distinct escalating steering phrase + high-temp burst.
+                        // Keep n_doom_escapes decoupled from res.n_rewinds so --rw-temp-mode step / Pantheon
+                        // rewind budgets are not polluted by doomloop escapes.
+                        const int32_t esc_idx = res.n_doom_escapes;
                         res.n_doom_escapes += 1;
-                        res.n_rewinds      += 1;
                         res.rewind_kinds.push_back(std::string("doom_escape:") + dm.reason);
-                        inject_toks(doom_phrase_toks);
+                        last_doom_pre_gen_idx = t_gen_idx;
+                        if (!doom_phrase_bank.empty()) {
+                            const size_t p_idx = std::min<size_t>((size_t) esc_idx, doom_phrase_bank.size() - 1);
+                            inject_toks(doom_phrase_bank[p_idx]);
+                        }
                         if (decode_err) {
                             break;
                         }
-                        doom_floor_idx      = (int32_t) gen_ids.size();
-                        doom_temp_remaining = cfg.doom_temp_tokens;
-                        cooldown            = cfg.cooldown_tokens;
+                        doom_floor_idx         = (int32_t) gen_ids.size();
+                        last_doom_post_gen_idx = doom_floor_idx;
+                        doom_temp_remaining    = cfg.doom_temp_tokens;
+                        cooldown               = cfg.cooldown_tokens;
                         if (use_pantheon) {
                             compute_logit_scalars(llama_get_logits_ith(ctx, -1), n_vocab, cur_sc);
                         }
@@ -3074,6 +3121,8 @@ llama_pantheon_gen_result llama_pantheon_generate(
                         res.closed_think       = true;
                         res.closed_by_doomloop = true;
                         doom_temp_remaining    = 0;
+                        last_doom_pre_gen_idx  = -1;
+                        last_doom_post_gen_idx = -1;
                         res.rewind_kinds.push_back(std::string("doom_close:") + dm.reason);
                         if (cfg.on_think_changed) {
                             cfg.on_think_changed(false);
@@ -3202,6 +3251,13 @@ llama_pantheon_gen_result llama_pantheon_generate(
                         close_think_armed = false;
                         last_delphi_prob  = -1.0f;
                         revision_armed    = false;
+                        if (doom_floor_idx > t_gen_idx) {
+                            doom_floor_idx = t_gen_idx;
+                        }
+                        if (last_doom_pre_gen_idx > t_gen_idx) {
+                            last_doom_pre_gen_idx  = -1;
+                            last_doom_post_gen_idx = -1;
+                        }
                         prev_recr_state.reset();
                         gpu_feat.reset_prev();
                         pantheon->on_rewind(sess);
@@ -3403,6 +3459,13 @@ llama_pantheon_gen_result llama_pantheon_generate(
                         }
                         close_think_armed = false;
                         last_delphi_prob  = -1.0f;
+                        if (doom_floor_idx > t_gen_idx) {
+                            doom_floor_idx = t_gen_idx;
+                        }
+                        if (last_doom_pre_gen_idx > t_gen_idx) {
+                            last_doom_pre_gen_idx  = -1;
+                            last_doom_post_gen_idx = -1;
+                        }
                         prev_recr_state.reset();
                         gpu_feat.reset_prev();
                         pantheon->on_rewind(sess);

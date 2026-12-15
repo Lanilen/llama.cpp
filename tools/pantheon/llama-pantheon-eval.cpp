@@ -73,14 +73,14 @@ int main(int argc, char ** argv) {
     float       pantheon_onset_thr     = -1.0f;
     bool        doom_catch             = false;
     int32_t     doom_kmer_len          = 12;
-    int32_t     doom_window            = 512;
+    int32_t     doom_window            = 2048;
     int32_t     doom_kmer_repeats      = 4;
     int32_t     doom_min_span          = 48;
     float       doom_sat_ratio         = 0.45f;
     int32_t     doom_max_escapes       = 3;
     float       doom_temp              = 0.8f;
     int32_t     doom_temp_tokens       = 100;
-    std::string doom_phrase            = "\nWait — I got caught in a loop. Let me step back and try a completely different approach:\n";
+    std::string doom_phrase            = "";
 
     std::vector<char *> fwd_argv;
     fwd_argv.push_back(argv[0]);

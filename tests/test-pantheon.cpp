@@ -97,14 +97,14 @@ static void test_doomloop_detector() {
         CHECK(m.loop_start_idx == 60);
         CHECK(std::strcmp(m.reason, "kmer_repeat") == 0);
     }
-    // 5. Stale old repetition far before tail (>256 fresh tokens since last repeat): should NOT fire
+    // 5. Stale old repetition far before tail (>512 fresh tokens since last repeat): should NOT fire
     {
         std::vector<llama_token> toks;
         for (int r = 0; r < 4; ++r) {
             for (int j = 0; j < 14; ++j) toks.push_back((llama_token) (9000 + j));
             for (int g = 0; g < 15; ++g) toks.push_back((llama_token) (11000 + r * 50 + g));
         }
-        for (int i = 0; i < 320; ++i) toks.push_back((llama_token) (20000 + i));
+        for (int i = 0; i < 600; ++i) toks.push_back((llama_token) (20000 + i));
         auto m = llama_pantheon::detect_tail_doomloop(toks, 0);
         CHECK(!m.detected);
     }
@@ -118,6 +118,33 @@ static void test_doomloop_detector() {
         for (int i = 0; i < 120; ++i) toks.push_back((llama_token) (30000 + i));
         auto m = llama_pantheon::detect_tail_doomloop(toks, floor_idx);
         CHECK(!m.detected);
+    }
+    // 7. Long ~250-token incrementing-label scenario loop (e.g. Scenario A..D): caught inside 2048 window
+    {
+        std::vector<llama_token> toks;
+        for (int i = 0; i < 100; ++i) toks.push_back((llama_token) (100 + i));
+        for (int r = 0; r < 4; ++r) {
+            toks.push_back((llama_token) (40000 + r)); // incrementing Scenario label
+            for (int j = 0; j < 20; ++j) toks.push_back((llama_token) (45000 + j)); // shared boilerplate 12-mer
+            for (int g = 0; g < 230; ++g) toks.push_back((llama_token) (50000 + r * 300 + g)); // varying body
+        }
+        auto m = llama_pantheon::detect_tail_doomloop(toks, 0);
+        CHECK(m.detected);
+        CHECK(m.loop_start_idx == 101);
+        CHECK(std::strcmp(m.reason, "kmer_repeat") == 0);
+    }
+    // 8. Medium ~170-token drifting saturation loop over 512-token window (only 3 repeats, below kmer_repeats=4)
+    {
+        std::vector<llama_token> toks;
+        for (int i = 0; i < 60; ++i) toks.push_back((llama_token) (100 + i));
+        for (int r = 0; r < 3; ++r) {
+            for (int j = 0; j < 170; ++j) toks.push_back((llama_token) (60000 + j));
+            toks.push_back((llama_token) (70000 + r)); // breaks exact periodicity
+        }
+        auto m = llama_pantheon::detect_tail_doomloop(toks, 0);
+        CHECK(m.detected);
+        CHECK(std::strcmp(m.reason, "kmer_saturation") == 0);
+        CHECK(m.unique_ratio < 0.45f);
     }
     std::printf("  [PASS] test_doomloop_detector\n");
 }
