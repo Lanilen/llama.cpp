@@ -997,8 +997,8 @@ const std::vector<std::string> & llama_pantheon::thanatos_phrases()   const { re
 const std::vector<std::string> & llama_pantheon::default_thanatos_phrases() {
     static const std::vector<std::string> kDefault = {
         "\nWait — I'm going in circles. Let me drop this line of thought and approach the problem from a fresh angle:\n",
-        "\nHold on, that angle looped too. Let me strip this back to the essential facts and work straight to the solution:\n",
-        "\nEnough second-guessing — I already have enough information to answer. Let me summarize my best conclusion concisely and wrap up:\n",
+        "\nHold on, that angle looped too. Let me discard that attempt, re-read the problem carefully, and try a different method:\n",
+        "\nLet me step back one last time, keep only what I have actually verified, and carefully finish the derivation:\n",
     };
     return kDefault;
 }
@@ -2701,10 +2701,12 @@ llama_pantheon_gen_result llama_pantheon_generate(
     int32_t                              max_rw_len       = 0;
     int32_t                              last_rw_gen_idx  = -1;
     float                                last_delphi_prob = -1.0f;
-    int32_t                              doom_floor_idx         = 0;
-    int32_t                              doom_temp_remaining    = 0;
-    int32_t                              last_doom_pre_gen_idx  = -1;
-    int32_t                              last_doom_post_gen_idx = -1;
+    int32_t                              doom_floor_idx            = 0;
+    int32_t                              doom_temp_remaining       = 0;
+    int32_t                              doom_think_lock_remaining = 0;
+    int32_t                              answer_start_idx          = -1;
+    int32_t                              last_doom_pre_gen_idx     = -1;
+    int32_t                              last_doom_post_gen_idx    = -1;
     const bool                           dyn_temp_enabled =
         (use_pantheon && (cfg.rw_temp_mode != LLAMA_PANTHEON_RW_TEMP_OFF || cfg.delphi_veto_temp_bump > 0.0f)) ||
         (cfg.doom_catch && cfg.doom_temp > cfg.temp);
@@ -2801,6 +2803,14 @@ llama_pantheon_gen_result llama_pantheon_generate(
         }
 
         const int64_t ts0 = pnow();
+        // Suppress premature </think> right after a Thanatos escape so small models actually rethink instead of bailing on token #1.
+        if (cfg.doom_catch && in_think && doom_think_lock_remaining > 0 && think_end_id != LLAMA_TOKEN_NULL) {
+            float * lg_mut = llama_get_logits_ith(ctx, -1);
+            if (lg_mut != nullptr && think_end_id >= 0 && think_end_id < n_vocab) {
+                lg_mut[think_end_id] = -1e30f;
+            }
+            doom_think_lock_remaining -= 1;
+        }
         const bool direct_greedy = (active_temp <= 0.0f && cfg.presence_penalty <= 0.0f);
         llama_token nxt = LLAMA_TOKEN_NULL;
         if (direct_greedy) {
@@ -2890,6 +2900,8 @@ llama_pantheon_gen_result llama_pantheon_generate(
             in_think = false;
             crystal_active = false;
             close_think_armed = false;
+            doom_think_lock_remaining = 0;
+            answer_start_idx = (int32_t) gen_ids.size();
             res.closed_think = true;
             res.close_delphi_prob = last_delphi_prob;
             if (cfg.on_think_changed) {
@@ -2983,6 +2995,30 @@ llama_pantheon_gen_result llama_pantheon_generate(
             res.sum_passes += 1;
         }
 
+        // Post-</think> answer-side Thanatos kill-switch: stop cleanly if the final answer itself enters a hard tail loop
+        if (cfg.doom_catch && !in_think) {
+            const int32_t ans_floor = (answer_start_idx >= 0) ? answer_start_idx : 0;
+            const int32_t ans_len   = (int32_t) gen_ids.size() - ans_floor;
+            if (ans_len >= 64 && (ans_len % 4 == 0)) {
+                const auto adm = llama_pantheon::detect_tail_doomloop(
+                    gen_ids, ans_floor,
+                    cfg.doom_kmer_len,
+                    std::min<int32_t>(cfg.doom_window, 1024),
+                    std::max<int32_t>(cfg.doom_kmer_repeats, 5),
+                    std::max<int32_t>(cfg.doom_min_span, 64),
+                    std::min<float>(cfg.doom_sat_ratio, 0.35f));
+                if (adm.detected) {
+                    const int32_t cut_to = std::clamp(adm.loop_start_idx, ans_floor, (int32_t) gen_ids.size());
+                    gen_ids.resize((size_t) cut_to);
+                    gen_pieces.resize((size_t) cut_to);
+                    res.stopped_by_thanatos_answer = true;
+                    res.finish_reason = "stop";
+                    res.rewind_kinds.push_back(std::string("thanatos_ans_stop:") + adm.reason);
+                    break;
+                }
+            }
+        }
+
         if (!need_checkpoints || !in_think) {
             continue;
         }
@@ -3045,14 +3081,28 @@ llama_pantheon_gen_result llama_pantheon_generate(
                 }
                 // Avoid stacking escape banners in KV: if the model re-looped within 512 tokens of the
                 // previous escape injection, roll back cleanly to the checkpoint BEFORE that prior banner.
+                int32_t target_stack_idx = -1;
+                for (int32_t i = 0; i < (int32_t) stack.size(); ++i) {
+                    if (&stack[(size_t) i] == target) {
+                        target_stack_idx = i;
+                        break;
+                    }
+                }
                 if (last_doom_pre_gen_idx >= 0 && last_doom_post_gen_idx >= 0 &&
                     (dm.loop_start_idx - last_doom_post_gen_idx) <= 512) {
                     for (int32_t i = (int32_t) stack.size() - 1; i >= 0; --i) {
                         if (stack[(size_t) i].gen_idx == last_doom_pre_gen_idx) {
                             target = &stack[(size_t) i];
+                            target_stack_idx = i;
                             break;
                         }
                     }
+                }
+                // Optional progressive deeper rollback on strikes 2+ (preserves cp0 unless stack has only cp0).
+                if (cfg.doom_rollback_step > 0 && res.n_doom_escapes > 0 && target_stack_idx > 1) {
+                    const int32_t back = cfg.doom_rollback_step * res.n_doom_escapes;
+                    const int32_t deeper_idx = std::max<int32_t>(1, target_stack_idx - back);
+                    target = &stack[(size_t) deeper_idx];
                 }
 
                 // Hard truncate: KV cache truncated to target->abs_seq_len and GDN/conv hard-restored (alpha=0.0, zero carryover).
@@ -3157,22 +3207,24 @@ llama_pantheon_gen_result llama_pantheon_generate(
                         if (decode_err) {
                             break;
                         }
-                        doom_floor_idx         = (int32_t) gen_ids.size();
-                        last_doom_post_gen_idx = doom_floor_idx;
-                        doom_temp_remaining    = cfg.doom_temp_tokens;
-                        cooldown               = cfg.cooldown_tokens;
+                        doom_floor_idx            = (int32_t) gen_ids.size();
+                        last_doom_post_gen_idx    = doom_floor_idx;
+                        doom_temp_remaining       = cfg.doom_temp_tokens;
+                        doom_think_lock_remaining = std::max<int32_t>(0, cfg.doom_min_think_after_escape);
+                        cooldown                  = cfg.cooldown_tokens;
                         if (use_pantheon) {
                             compute_logit_scalars(llama_get_logits_ith(ctx, -1), n_vocab, cur_sc);
                         }
                         continue;
                     } else if (think_end_id != LLAMA_TOKEN_NULL) {
                         // Final strike (e.g. 4th detection): close </think>\n\n cleanly so model emits its answer
-                        in_think               = false;
-                        res.closed_think       = true;
-                        res.closed_by_doomloop = true;
-                        doom_temp_remaining    = 0;
-                        last_doom_pre_gen_idx  = -1;
-                        last_doom_post_gen_idx = -1;
+                        in_think                  = false;
+                        res.closed_think          = true;
+                        res.closed_by_doomloop    = true;
+                        doom_temp_remaining       = 0;
+                        doom_think_lock_remaining = 0;
+                        last_doom_pre_gen_idx     = -1;
+                        last_doom_post_gen_idx    = -1;
                         res.rewind_kinds.push_back(std::string("doom_close:") + dm.reason);
                         if (cfg.on_think_changed) {
                             cfg.on_think_changed(false);
@@ -3181,6 +3233,7 @@ llama_pantheon_gen_result llama_pantheon_generate(
                         close_inj.push_back(think_end_id);
                         close_inj.insert(close_inj.end(), nl2_toks.begin(), nl2_toks.end());
                         inject_toks(close_inj);
+                        answer_start_idx = (int32_t) gen_ids.size();
                         if (decode_err) {
                             break;
                         }
@@ -3378,7 +3431,7 @@ llama_pantheon_gen_result llama_pantheon_generate(
         }
 
         // 3a. Delphi continuous thinking-effort early closure
-        if (pantheon->has_delphi() && in_think && !crystal_active &&
+        if (pantheon->has_delphi() && in_think && !crystal_active && doom_think_lock_remaining == 0 &&
             think_end_id != LLAMA_TOKEN_NULL && (int32_t) gen_ids.size() >= eff_min_think) {
             if (ev.delphi_triggered) {
                 close_think_armed = true;
@@ -3414,6 +3467,7 @@ llama_pantheon_gen_result llama_pantheon_generate(
                         res.peak_kv = (int32_t) cur_pos;
                     }
                 }
+                answer_start_idx = (int32_t) gen_ids.size();
                 continue;
             }
         }

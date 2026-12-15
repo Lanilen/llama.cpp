@@ -205,6 +205,8 @@ struct llama_pantheon_gen_config {
     int32_t                     doom_max_escapes         = 3;
     float                       doom_temp                = 0.8f;
     int32_t                     doom_temp_tokens         = 100;
+    int32_t                     doom_min_think_after_escape = 48; // suppress </think> & Delphi close for N tokens after an escape so small models rethink instead of panic-closing
+    int32_t                     doom_rollback_step       = 0;     // optional: extra checkpoints to step back per escape strike (0 = onset/anti-stack only)
     std::string                 doom_phrase              = ""; // legacy single-phrase override (use thanatos_phrases / thanatos_phrase_slots)
     std::vector<std::string>    thanatos_phrases;              // CLI full-bank override (--thanatos-phrase repeated); empty => GGUF or built-in 3
     std::vector<std::string>    thanatos_phrase_slots;         // optional per-slot overrides [0..2] (--thanatos-phrase-1/2/3); empty string keeps baked-in default
@@ -247,8 +249,9 @@ struct llama_pantheon_gen_result {
     float                    max_onset_prob        = 0.0f;
     int32_t                  n_pre_triggers        = 0;
     int32_t                  n_onset_triggers      = 0;
-    int32_t                  n_doom_escapes        = 0;
-    bool                     closed_by_doomloop    = false;
+    int32_t                  n_doom_escapes             = 0;
+    bool                     closed_by_doomloop         = false;
+    bool                     stopped_by_thanatos_answer = false;
     std::vector<std::string> rewind_kinds;
     double                   elapsed_ms            = 0.0;
 };

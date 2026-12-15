@@ -80,6 +80,8 @@ int main(int argc, char ** argv) {
     int32_t     doom_max_escapes       = 3;
     float       doom_temp              = 0.8f;
     int32_t     doom_temp_tokens       = 100;
+    int32_t     doom_min_think_after   = 48;
+    int32_t     doom_rollback_step     = 0;
     std::vector<std::string> thanatos_phrases;
     std::vector<std::string> thanatos_phrase_slots(3);
 
@@ -154,6 +156,10 @@ int main(int argc, char ** argv) {
             doom_temp = (float) std::atof(argv[++i]);
         } else if ((std::strcmp(argv[i], "--thanatos-temp-tokens") == 0 || std::strcmp(argv[i], "--doom-temp-tokens") == 0) && i + 1 < argc) {
             doom_temp_tokens = std::atoi(argv[++i]);
+        } else if (std::strcmp(argv[i], "--thanatos-min-think-after-escape") == 0 && i + 1 < argc) {
+            doom_min_think_after = std::atoi(argv[++i]);
+        } else if (std::strcmp(argv[i], "--thanatos-rollback-step") == 0 && i + 1 < argc) {
+            doom_rollback_step = std::atoi(argv[++i]);
         } else if ((std::strcmp(argv[i], "--thanatos-phrase") == 0 || std::strcmp(argv[i], "--doom-phrase") == 0) && i + 1 < argc) {
             thanatos_phrases.emplace_back(argv[++i]);
         } else if (std::strcmp(argv[i], "--thanatos-phrase-1") == 0 && i + 1 < argc) {
@@ -283,9 +289,11 @@ int main(int argc, char ** argv) {
         gcfg.doom_min_span            = doom_min_span;
         gcfg.doom_sat_ratio           = doom_sat_ratio;
         gcfg.doom_max_escapes         = doom_max_escapes;
-        gcfg.doom_temp                = doom_temp;
-        gcfg.doom_temp_tokens         = doom_temp_tokens;
-        gcfg.thanatos_phrases         = thanatos_phrases;
+        gcfg.doom_temp                   = doom_temp;
+        gcfg.doom_temp_tokens            = doom_temp_tokens;
+        gcfg.doom_min_think_after_escape = doom_min_think_after;
+        gcfg.doom_rollback_step          = doom_rollback_step;
+        gcfg.thanatos_phrases            = thanatos_phrases;
         gcfg.thanatos_phrase_slots    = thanatos_phrase_slots;
 
         if (!params.loop_adapter_path.empty()) {
@@ -329,8 +337,9 @@ int main(int argc, char ** argv) {
         rec["max_onset_prob"]      = gres.max_onset_prob;
         rec["n_pre_triggers"]      = gres.n_pre_triggers;
         rec["n_onset_triggers"]    = gres.n_onset_triggers;
-        rec["doom_escapes"]        = gres.n_doom_escapes;
-        rec["closed_by_doomloop"]  = gres.closed_by_doomloop;
+        rec["doom_escapes"]               = gres.n_doom_escapes;
+        rec["closed_by_doomloop"]         = gres.closed_by_doomloop;
+        rec["stopped_by_thanatos_answer"] = gres.stopped_by_thanatos_answer;
         if (!gres.rewind_kinds.empty()) {
             rec["rewind_kinds"] = gres.rewind_kinds;
         }
