@@ -49,6 +49,79 @@ static void test_lexical_helpers() {
     std::printf("  [PASS] test_lexical_helpers\n");
 }
 
+static void test_doomloop_detector() {
+    // 1. Clean non-repeating reasoning stream: zero false positives
+    {
+        std::vector<llama_token> toks;
+        for (int i = 0; i < 400; ++i) {
+            toks.push_back((llama_token) (1000 + i));
+        }
+        auto m = llama_pantheon::detect_tail_doomloop(toks, 0);
+        CHECK(!m.detected);
+    }
+    // 2. Short periodic tail loop (P=8 repeated 6 times = 48 tokens)
+    {
+        std::vector<llama_token> toks;
+        for (int i = 0; i < 100; ++i) toks.push_back((llama_token) (100 + i));
+        for (int r = 0; r < 6; ++r) {
+            for (int j = 0; j < 8; ++j) toks.push_back((llama_token) (5000 + j));
+        }
+        auto m = llama_pantheon::detect_tail_doomloop(toks, 0);
+        CHECK(m.detected);
+        CHECK(m.period == 8);
+        CHECK(m.loop_start_idx == 100);
+        CHECK(std::strcmp(m.reason, "periodic") == 0);
+    }
+    // 3. Long paragraph periodic tail loop (P=60 repeated 3 times = 180 tokens)
+    {
+        std::vector<llama_token> toks;
+        for (int i = 0; i < 80; ++i) toks.push_back((llama_token) (200 + i));
+        for (int r = 0; r < 3; ++r) {
+            for (int j = 0; j < 60; ++j) toks.push_back((llama_token) (7000 + j));
+        }
+        auto m = llama_pantheon::detect_tail_doomloop(toks, 0);
+        CHECK(m.detected);
+        CHECK(m.period == 60);
+        CHECK(m.loop_start_idx == 80);
+    }
+    // 4. Drifting non-periodic k-mer loop (12-mer repeated 4 times with varying glue between)
+    {
+        std::vector<llama_token> toks;
+        for (int i = 0; i < 60; ++i) toks.push_back((llama_token) (300 + i));
+        for (int r = 0; r < 4; ++r) {
+            for (int j = 0; j < 14; ++j) toks.push_back((llama_token) (9000 + j));
+            for (int g = 0; g < 20 + r * 3; ++g) toks.push_back((llama_token) (10000 + r * 100 + g));
+        }
+        auto m = llama_pantheon::detect_tail_doomloop(toks, 0);
+        CHECK(m.detected);
+        CHECK(m.loop_start_idx == 60);
+        CHECK(std::strcmp(m.reason, "kmer_repeat") == 0);
+    }
+    // 5. Stale old repetition far before tail (>256 fresh tokens since last repeat): should NOT fire
+    {
+        std::vector<llama_token> toks;
+        for (int r = 0; r < 4; ++r) {
+            for (int j = 0; j < 14; ++j) toks.push_back((llama_token) (9000 + j));
+            for (int g = 0; g < 15; ++g) toks.push_back((llama_token) (11000 + r * 50 + g));
+        }
+        for (int i = 0; i < 320; ++i) toks.push_back((llama_token) (20000 + i));
+        auto m = llama_pantheon::detect_tail_doomloop(toks, 0);
+        CHECK(!m.detected);
+    }
+    // 6. floor_idx isolation: repetition strictly before floor_idx must not re-trigger
+    {
+        std::vector<llama_token> toks;
+        for (int r = 0; r < 6; ++r) {
+            for (int j = 0; j < 12; ++j) toks.push_back((llama_token) (5000 + j));
+        }
+        const int32_t floor_idx = (int32_t) toks.size();
+        for (int i = 0; i < 120; ++i) toks.push_back((llama_token) (30000 + i));
+        auto m = llama_pantheon::detect_tail_doomloop(toks, floor_idx);
+        CHECK(!m.detected);
+    }
+    std::printf("  [PASS] test_doomloop_detector\n");
+}
+
 // Optional exact numerical parity test against PyTorch `pantheon` on a real exported GGUF sidecar.
 // Binary reference layout (little-endian):
 //   int32_t d_model, gdn_dim, n_steps, n_experts
@@ -140,6 +213,7 @@ static void test_gguf_parity(const std::string & gguf_path, const std::string & 
 int main(int argc, char ** argv) {
     test_gdn_norm_preserved_blend();
     test_lexical_helpers();
+    test_doomloop_detector();
 
     std::string gguf_path;
     std::string ref_path;

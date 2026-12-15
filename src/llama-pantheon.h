@@ -123,6 +123,24 @@ public:
     static bool has_substantive_realization(const std::string & text, int min_content_tokens = 4);
     static const char * classify_boundary(const std::string & prev_tail, const std::string & new_piece);
 
+    // Tail k-mer / periodic doomloop detector (pure token-ID check, <5 us).
+    struct doomloop_match {
+        bool         detected       = false;
+        int32_t      loop_start_idx = -1;
+        int32_t      period         = 0;
+        int32_t      repeats        = 0;
+        float        unique_ratio   = 1.0f;
+        const char * reason         = "";
+    };
+    static doomloop_match detect_tail_doomloop(
+            const std::vector<llama_token> & gen_ids,
+            int32_t floor_idx        = 0,
+            int32_t kmer_len         = 12,
+            int32_t window           = 512,
+            int32_t min_kmer_repeats = 4,
+            int32_t min_span         = 48,
+            float   sat_ratio        = 0.45f);
+
 private:
     llama_pantheon();
     struct impl;
@@ -170,6 +188,17 @@ struct llama_pantheon_gen_config {
     float                       code_rewind_alpha        = -1.0f; // >=0 overrides GDN rewind alpha across code blocks (e.g. 1.0 = pure snap restore)
     float                       pre_thr                  = -1.0f; // >=0 overrides strict_pre trigger threshold (else GGUF/0.72 default)
     float                       onset_thr                = -1.0f; // >=0 overrides onset trigger threshold (else GGUF/0.65 default)
+    // Tail k-mer doomloop catcher (hard truncate + high-entropy steering phrase + high-temp burst, close </think> after max escapes)
+    bool                        doom_catch               = false;
+    int32_t                     doom_kmer_len            = 12;
+    int32_t                     doom_window              = 512;
+    int32_t                     doom_kmer_repeats        = 4;
+    int32_t                     doom_min_span            = 48;
+    float                       doom_sat_ratio           = 0.45f;
+    int32_t                     doom_max_escapes         = 3;
+    float                       doom_temp                = 0.8f;
+    int32_t                     doom_temp_tokens         = 100;
+    std::string                 doom_phrase              = "\nWait — I got caught in a loop. Let me step back and try a completely different approach:\n";
     int32_t                     max_checkpoints          = 32;
     int32_t                     min_rewind_tokens    = 20;
     int32_t                     max_rewinds_per_unit = 2;
@@ -209,6 +238,8 @@ struct llama_pantheon_gen_result {
     float                    max_onset_prob        = 0.0f;
     int32_t                  n_pre_triggers        = 0;
     int32_t                  n_onset_triggers      = 0;
+    int32_t                  n_doom_escapes        = 0;
+    bool                     closed_by_doomloop    = false;
     std::vector<std::string> rewind_kinds;
     double                   elapsed_ms            = 0.0;
 };
