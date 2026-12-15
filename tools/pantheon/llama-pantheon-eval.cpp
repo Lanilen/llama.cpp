@@ -71,6 +71,19 @@ int main(int argc, char ** argv) {
     float       code_rewind_alpha      = -1.0f;
     float       pantheon_pre_thr       = -1.0f;
     float       pantheon_onset_thr     = -1.0f;
+    bool        doom_catch             = false;
+    int32_t     doom_kmer_len          = 12;
+    int32_t     doom_window            = 2048;
+    int32_t     doom_kmer_repeats      = 4;
+    int32_t     doom_min_span          = 48;
+    float       doom_sat_ratio         = 0.45f;
+    int32_t     doom_max_escapes       = 3;
+    float       doom_temp              = 0.8f;
+    int32_t     doom_temp_tokens       = 100;
+    int32_t     doom_min_think_after   = 48;
+    int32_t     doom_rollback_step     = 0;
+    std::vector<std::string> thanatos_phrases;
+    std::vector<std::string> thanatos_phrase_slots(3);
 
     std::vector<char *> fwd_argv;
     fwd_argv.push_back(argv[0]);
@@ -125,6 +138,36 @@ int main(int argc, char ** argv) {
             pantheon_pre_thr = (float) std::atof(argv[++i]);
         } else if (std::strcmp(argv[i], "--pantheon-onset-thr") == 0 && i + 1 < argc) {
             pantheon_onset_thr = (float) std::atof(argv[++i]);
+        } else if (std::strcmp(argv[i], "--thanatos") == 0 || std::strcmp(argv[i], "--doom-catch") == 0) {
+            doom_catch = true;
+        } else if ((std::strcmp(argv[i], "--thanatos-kmer") == 0 || std::strcmp(argv[i], "--doom-kmer") == 0) && i + 1 < argc) {
+            doom_kmer_len = std::atoi(argv[++i]);
+        } else if ((std::strcmp(argv[i], "--thanatos-window") == 0 || std::strcmp(argv[i], "--doom-window") == 0) && i + 1 < argc) {
+            doom_window = std::atoi(argv[++i]);
+        } else if ((std::strcmp(argv[i], "--thanatos-kmer-repeats") == 0 || std::strcmp(argv[i], "--doom-kmer-repeats") == 0) && i + 1 < argc) {
+            doom_kmer_repeats = std::atoi(argv[++i]);
+        } else if ((std::strcmp(argv[i], "--thanatos-min-span") == 0 || std::strcmp(argv[i], "--doom-min-span") == 0) && i + 1 < argc) {
+            doom_min_span = std::atoi(argv[++i]);
+        } else if ((std::strcmp(argv[i], "--thanatos-sat-ratio") == 0 || std::strcmp(argv[i], "--doom-sat-ratio") == 0) && i + 1 < argc) {
+            doom_sat_ratio = (float) std::atof(argv[++i]);
+        } else if ((std::strcmp(argv[i], "--thanatos-max-escapes") == 0 || std::strcmp(argv[i], "--doom-max-escapes") == 0) && i + 1 < argc) {
+            doom_max_escapes = std::atoi(argv[++i]);
+        } else if ((std::strcmp(argv[i], "--thanatos-temp") == 0 || std::strcmp(argv[i], "--doom-temp") == 0) && i + 1 < argc) {
+            doom_temp = (float) std::atof(argv[++i]);
+        } else if ((std::strcmp(argv[i], "--thanatos-temp-tokens") == 0 || std::strcmp(argv[i], "--doom-temp-tokens") == 0) && i + 1 < argc) {
+            doom_temp_tokens = std::atoi(argv[++i]);
+        } else if (std::strcmp(argv[i], "--thanatos-min-think-after-escape") == 0 && i + 1 < argc) {
+            doom_min_think_after = std::atoi(argv[++i]);
+        } else if (std::strcmp(argv[i], "--thanatos-rollback-step") == 0 && i + 1 < argc) {
+            doom_rollback_step = std::atoi(argv[++i]);
+        } else if ((std::strcmp(argv[i], "--thanatos-phrase") == 0 || std::strcmp(argv[i], "--doom-phrase") == 0) && i + 1 < argc) {
+            thanatos_phrases.emplace_back(argv[++i]);
+        } else if (std::strcmp(argv[i], "--thanatos-phrase-1") == 0 && i + 1 < argc) {
+            thanatos_phrase_slots[0] = argv[++i];
+        } else if (std::strcmp(argv[i], "--thanatos-phrase-2") == 0 && i + 1 < argc) {
+            thanatos_phrase_slots[1] = argv[++i];
+        } else if (std::strcmp(argv[i], "--thanatos-phrase-3") == 0 && i + 1 < argc) {
+            thanatos_phrase_slots[2] = argv[++i];
         } else {
             fwd_argv.push_back(argv[i]);
         }
@@ -239,6 +282,19 @@ int main(int argc, char ** argv) {
         gcfg.code_rewind_alpha        = code_rewind_alpha;
         gcfg.pre_thr                  = pantheon_pre_thr;
         gcfg.onset_thr                = pantheon_onset_thr;
+        gcfg.doom_catch               = doom_catch;
+        gcfg.doom_kmer_len            = doom_kmer_len;
+        gcfg.doom_window              = doom_window;
+        gcfg.doom_kmer_repeats        = doom_kmer_repeats;
+        gcfg.doom_min_span            = doom_min_span;
+        gcfg.doom_sat_ratio           = doom_sat_ratio;
+        gcfg.doom_max_escapes         = doom_max_escapes;
+        gcfg.doom_temp                   = doom_temp;
+        gcfg.doom_temp_tokens            = doom_temp_tokens;
+        gcfg.doom_min_think_after_escape = doom_min_think_after;
+        gcfg.doom_rollback_step          = doom_rollback_step;
+        gcfg.thanatos_phrases            = thanatos_phrases;
+        gcfg.thanatos_phrase_slots    = thanatos_phrase_slots;
 
         if (!params.loop_adapter_path.empty()) {
             gcfg.on_think_changed = [ctx](bool in_think) {
@@ -281,6 +337,9 @@ int main(int argc, char ** argv) {
         rec["max_onset_prob"]      = gres.max_onset_prob;
         rec["n_pre_triggers"]      = gres.n_pre_triggers;
         rec["n_onset_triggers"]    = gres.n_onset_triggers;
+        rec["doom_escapes"]               = gres.n_doom_escapes;
+        rec["closed_by_doomloop"]         = gres.closed_by_doomloop;
+        rec["stopped_by_thanatos_answer"] = gres.stopped_by_thanatos_answer;
         if (!gres.rewind_kinds.empty()) {
             rec["rewind_kinds"] = gres.rewind_kinds;
         }
@@ -296,9 +355,10 @@ int main(int argc, char ** argv) {
         out.flush();
         n_run++;
 
-        std::fprintf(stderr, "[pantheon-eval] #%d id=%s tok=%d fwd=%d rw=%d delphi=%d veto=%d dprob=%.2f dom=%s avgP=%.2f %.1f tok/s\n",
+        std::fprintf(stderr, "[pantheon-eval] #%d id=%s tok=%d fwd=%d rw=%d doom=%d/%d delphi=%d veto=%d dprob=%.2f dom=%s avgP=%.2f %.1f tok/s\n",
                 n_run + n_skip, id_str.c_str(), (int) gres.tokens.size(), gres.total_fwd_steps,
-                gres.n_rewinds, (int) gres.closed_by_delphi, gres.n_delphi_vetoes, gres.close_delphi_prob,
+                gres.n_rewinds, gres.n_doom_escapes, (int) gres.closed_by_doomloop,
+                (int) gres.closed_by_delphi, gres.n_delphi_vetoes, gres.close_delphi_prob,
                 gres.top_domain.c_str(), avg_p, tok_s);
     }
 
