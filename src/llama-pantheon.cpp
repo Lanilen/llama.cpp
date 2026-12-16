@@ -884,6 +884,58 @@ bool kv_bool(const gguf_context * g, const char * key, bool def) {
     return id >= 0 ? gguf_get_val_bool(g, id) : def;
 }
 
+bool kv_opt_i32(const gguf_context * g, const char * key, int32_t & out) {
+    const int64_t id = gguf_find_key(g, key);
+    if (id < 0) return false;
+    const enum gguf_type t = gguf_get_kv_type(g, id);
+    if (t == GGUF_TYPE_INT32)  { out = gguf_get_val_i32(g, id); return true; }
+    if (t == GGUF_TYPE_UINT32) { out = (int32_t) gguf_get_val_u32(g, id); return true; }
+    if (t == GGUF_TYPE_INT64)  { out = (int32_t) gguf_get_val_i64(g, id); return true; }
+    return false;
+}
+
+bool kv_opt_f32(const gguf_context * g, const char * key, float & out) {
+    const int64_t id = gguf_find_key(g, key);
+    if (id < 0) return false;
+    const enum gguf_type t = gguf_get_kv_type(g, id);
+    if (t == GGUF_TYPE_FLOAT32) { out = gguf_get_val_f32(g, id); return true; }
+    if (t == GGUF_TYPE_FLOAT64) { out = (float) gguf_get_val_f64(g, id); return true; }
+    return false;
+}
+
+bool kv_opt_bool(const gguf_context * g, const char * key, bool & out) {
+    const int64_t id = gguf_find_key(g, key);
+    if (id < 0 || gguf_get_kv_type(g, id) != GGUF_TYPE_BOOL) return false;
+    out = gguf_get_val_bool(g, id);
+    return true;
+}
+
+bool kv_opt_str(const gguf_context * g, const char * key, std::string & out) {
+    const int64_t id = gguf_find_key(g, key);
+    if (id < 0 || gguf_get_kv_type(g, id) != GGUF_TYPE_STRING) return false;
+    const char * s = gguf_get_val_str(g, id);
+    if (!s) return false;
+    out = s;
+    return true;
+}
+
+bool parse_default_effort(const std::string & s, llama_pantheon_effort & out) {
+    if (s == "off" || s == "none" || s == "0") { out = LLAMA_PANTHEON_EFFORT_OFF;    return true; }
+    if (s == "low")                            { out = LLAMA_PANTHEON_EFFORT_LOW;    return true; }
+    if (s == "medium")                         { out = LLAMA_PANTHEON_EFFORT_MEDIUM; return true; }
+    if (s == "high")                           { out = LLAMA_PANTHEON_EFFORT_HIGH;   return true; }
+    return false;
+}
+
+bool parse_default_rw_temp_mode(const std::string & s, llama_pantheon_rw_temp_mode & out) {
+    if (s == "off" || s == "none") { out = LLAMA_PANTHEON_RW_TEMP_OFF;      return true; }
+    if (s == "window")             { out = LLAMA_PANTHEON_RW_TEMP_WINDOW;   return true; }
+    if (s == "step")               { out = LLAMA_PANTHEON_RW_TEMP_STEP;     return true; }
+    if (s == "burst")              { out = LLAMA_PANTHEON_RW_TEMP_BURST;    return true; }
+    if (s == "pantheon")           { out = LLAMA_PANTHEON_RW_TEMP_PANTHEON; return true; }
+    return false;
+}
+
 bool load_moe(
         const gguf_context * gctx,
         FILE * fp,
@@ -939,6 +991,7 @@ struct llama_pantheon::impl {
     std::vector<int32_t>     domain_max_rewinds;
     std::vector<float>       gdn_alphas; // sigmoid(alpha_logits)
     std::vector<std::string> thanatos_phrases; // optional GGUF `pantheon.thanatos.phrases`
+    llama_pantheon_defaults  defaults;         // optional GGUF `pantheon.default.*`
 
     moe_weights    strict_pre;
     moe_weights    onset;
@@ -993,6 +1046,39 @@ const std::vector<int32_t>     & llama_pantheon::domain_p10()         const { re
 const std::vector<int32_t>     & llama_pantheon::domain_max_rewinds() const { return pimpl->domain_max_rewinds; }
 const std::vector<float>       & llama_pantheon::gdn_alphas()         const { return pimpl->gdn_alphas; }
 const std::vector<std::string> & llama_pantheon::thanatos_phrases()   const { return pimpl->thanatos_phrases; }
+const llama_pantheon_defaults  & llama_pantheon::defaults()           const { return pimpl->defaults; }
+
+void llama_pantheon::apply_defaults(llama_pantheon_gen_config & cfg) const {
+    const auto & d = pimpl->defaults;
+    if (d.has_effort)                   { cfg.effort                   = d.effort; }
+    if (d.has_temp)                     { cfg.temp                     = d.temp; }
+    if (d.has_rw_temp_mode)             { cfg.rw_temp_mode             = d.rw_temp_mode; }
+    if (d.has_rw_temp_val)              { cfg.rw_temp_val              = d.rw_temp_val; }
+    if (d.has_rw_temp_window)           { cfg.rw_temp_window           = d.rw_temp_window; }
+    if (d.has_rw_temp_min_rw)           { cfg.rw_temp_min_rw           = d.rw_temp_min_rw; }
+    if (d.has_rw_temp_burst_frac)       { cfg.rw_temp_burst_frac       = d.rw_temp_burst_frac; }
+    if (d.has_rw_temp_cooloff_mult)     { cfg.rw_temp_cooloff_mult     = d.rw_temp_cooloff_mult; }
+    if (d.has_rw_temp_step_offset)      { cfg.rw_temp_step_offset      = d.rw_temp_step_offset; }
+    if (d.has_norw_think_temp)          { cfg.norw_think_temp          = d.norw_think_temp; }
+    if (d.has_rw_temp_cool_after_think) { cfg.rw_temp_cool_after_think = d.rw_temp_cool_after_think; }
+    if (d.has_code_struct_boundaries)   { cfg.code_struct_boundaries   = d.code_struct_boundaries; }
+    if (d.has_code_splice)              { cfg.code_splice              = d.code_splice; }
+    if (d.has_code_splice_only)         { cfg.code_splice_only         = d.code_splice_only; }
+    if (d.has_code_strict_guard)        { cfg.code_strict_guard        = d.code_strict_guard; }
+    if (d.has_code_max_rewinds)         { cfg.code_max_rewinds         = d.code_max_rewinds; }
+    if (d.has_code_rewind_alpha)        { cfg.code_rewind_alpha        = d.code_rewind_alpha; }
+    if (d.has_thanatos)                 { cfg.doom_catch               = d.thanatos; }
+    if (d.has_thanatos_kmer_len)        { cfg.doom_kmer_len            = d.thanatos_kmer_len; }
+    if (d.has_thanatos_window)          { cfg.doom_window              = d.thanatos_window; }
+    if (d.has_thanatos_kmer_repeats)    { cfg.doom_kmer_repeats        = d.thanatos_kmer_repeats; }
+    if (d.has_thanatos_min_span)        { cfg.doom_min_span            = d.thanatos_min_span; }
+    if (d.has_thanatos_sat_ratio)       { cfg.doom_sat_ratio           = d.thanatos_sat_ratio; }
+    if (d.has_thanatos_max_escapes)     { cfg.doom_max_escapes         = d.thanatos_max_escapes; }
+    if (d.has_thanatos_temp)            { cfg.doom_temp                = d.thanatos_temp; }
+    if (d.has_thanatos_temp_tokens)     { cfg.doom_temp_tokens         = d.thanatos_temp_tokens; }
+    if (d.has_thanatos_min_think_after_escape) { cfg.doom_min_think_after_escape = d.thanatos_min_think_after_escape; }
+    if (d.has_thanatos_rollback_step)   { cfg.doom_rollback_step       = d.thanatos_rollback_step; }
+}
 
 const std::vector<std::string> & llama_pantheon::default_thanatos_phrases() {
     static const std::vector<std::string> kDefault = {
@@ -1104,6 +1190,44 @@ std::unique_ptr<llama_pantheon> llama_pantheon::load(const std::string & path) {
         }
     }
 
+    // Optional GGUF-baked inference defaults (`pantheon.default.*`)
+    {
+        auto & d = m.defaults;
+        std::string tmp_s;
+        if (kv_opt_str(gctx.get(), "pantheon.default.effort", tmp_s)) {
+            d.has_effort = parse_default_effort(tmp_s, d.effort);
+        }
+        d.has_temp = kv_opt_f32(gctx.get(), "pantheon.default.temp", d.temp);
+        if (kv_opt_str(gctx.get(), "pantheon.default.rw_temp_mode", tmp_s)) {
+            d.has_rw_temp_mode = parse_default_rw_temp_mode(tmp_s, d.rw_temp_mode);
+        }
+        d.has_rw_temp_val              = kv_opt_f32 (gctx.get(), "pantheon.default.rw_temp_val",              d.rw_temp_val);
+        d.has_rw_temp_window           = kv_opt_i32 (gctx.get(), "pantheon.default.rw_temp_window",           d.rw_temp_window);
+        d.has_rw_temp_min_rw           = kv_opt_i32 (gctx.get(), "pantheon.default.rw_temp_min_rw",           d.rw_temp_min_rw);
+        d.has_rw_temp_burst_frac       = kv_opt_f32 (gctx.get(), "pantheon.default.rw_temp_burst_frac",       d.rw_temp_burst_frac);
+        d.has_rw_temp_cooloff_mult     = kv_opt_f32 (gctx.get(), "pantheon.default.rw_temp_cooloff_mult",     d.rw_temp_cooloff_mult);
+        d.has_rw_temp_step_offset      = kv_opt_i32 (gctx.get(), "pantheon.default.rw_temp_step_offset",      d.rw_temp_step_offset);
+        d.has_norw_think_temp          = kv_opt_f32 (gctx.get(), "pantheon.default.norw_think_temp",          d.norw_think_temp);
+        d.has_rw_temp_cool_after_think = kv_opt_bool(gctx.get(), "pantheon.default.rw_temp_cool_after_think", d.rw_temp_cool_after_think);
+        d.has_code_struct_boundaries   = kv_opt_bool(gctx.get(), "pantheon.default.code_struct_boundaries",   d.code_struct_boundaries);
+        d.has_code_splice              = kv_opt_bool(gctx.get(), "pantheon.default.code_splice",              d.code_splice);
+        d.has_code_splice_only         = kv_opt_bool(gctx.get(), "pantheon.default.code_splice_only",         d.code_splice_only);
+        d.has_code_strict_guard        = kv_opt_bool(gctx.get(), "pantheon.default.code_strict_guard",        d.code_strict_guard);
+        d.has_code_max_rewinds         = kv_opt_i32 (gctx.get(), "pantheon.default.code_max_rewinds",         d.code_max_rewinds);
+        d.has_code_rewind_alpha        = kv_opt_f32 (gctx.get(), "pantheon.default.code_rewind_alpha",        d.code_rewind_alpha);
+        d.has_thanatos                 = kv_opt_bool(gctx.get(), "pantheon.default.thanatos",                 d.thanatos);
+        d.has_thanatos_kmer_len        = kv_opt_i32 (gctx.get(), "pantheon.default.thanatos.kmer_len",        d.thanatos_kmer_len);
+        d.has_thanatos_window          = kv_opt_i32 (gctx.get(), "pantheon.default.thanatos.window",          d.thanatos_window);
+        d.has_thanatos_kmer_repeats    = kv_opt_i32 (gctx.get(), "pantheon.default.thanatos.kmer_repeats",    d.thanatos_kmer_repeats);
+        d.has_thanatos_min_span        = kv_opt_i32 (gctx.get(), "pantheon.default.thanatos.min_span",        d.thanatos_min_span);
+        d.has_thanatos_sat_ratio       = kv_opt_f32 (gctx.get(), "pantheon.default.thanatos.sat_ratio",       d.thanatos_sat_ratio);
+        d.has_thanatos_max_escapes     = kv_opt_i32 (gctx.get(), "pantheon.default.thanatos.max_escapes",     d.thanatos_max_escapes);
+        d.has_thanatos_temp            = kv_opt_f32 (gctx.get(), "pantheon.default.thanatos.temp",            d.thanatos_temp);
+        d.has_thanatos_temp_tokens     = kv_opt_i32 (gctx.get(), "pantheon.default.thanatos.temp_tokens",     d.thanatos_temp_tokens);
+        d.has_thanatos_min_think_after_escape = kv_opt_i32(gctx.get(), "pantheon.default.thanatos.min_think_after_escape", d.thanatos_min_think_after_escape);
+        d.has_thanatos_rollback_step   = kv_opt_i32 (gctx.get(), "pantheon.default.thanatos.rollback_step",   d.thanatos_rollback_step);
+    }
+
     bool ok = load_moe(gctx.get(), fp, data_off, "strict_pre", m.experts, m.d_model, m.gdn_dim, m.scalar_dim, m.max_depth, m.strict_pre);
     if (m.has_onset) {
         ok &= load_moe(gctx.get(), fp, data_off, "onset", m.experts, m.d_model, m.gdn_dim, m.scalar_dim, m.max_depth, m.onset);
@@ -1135,10 +1259,10 @@ std::unique_ptr<llama_pantheon> llama_pantheon::load(const std::string & path) {
         return nullptr;
     }
 
-    LLAMA_LOG_INFO("%s: loaded '%s' (d=%d, gdn_dim=%d, experts=%zu, depth=%d, delphi=%d, gdn_gates=%zu, thanatos_phrases=%zu, pre_thr=%.4f, onset_thr=%.4f)\n",
+    LLAMA_LOG_INFO("%s: loaded '%s' (d=%d, gdn_dim=%d, experts=%zu, depth=%d, delphi=%d, gdn_gates=%zu, thanatos_phrases=%zu, baked_defaults=%d, pre_thr=%.4f, onset_thr=%.4f)\n",
         __func__, path.c_str(), m.d_model, m.gdn_dim, m.experts.size(),
         (int) m.has_trained_depth, (int) m.has_delphi, m.gdn_alphas.size(),
-        m.thanatos_phrases.size(), m.default_pre_thr, m.default_onset_thr);
+        m.thanatos_phrases.size(), (int) m.defaults.has_any(), m.default_pre_thr, m.default_onset_thr);
     return res;
 }
 
