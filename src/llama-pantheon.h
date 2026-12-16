@@ -27,6 +27,90 @@ enum llama_pantheon_effort {
     LLAMA_PANTHEON_EFFORT_HIGH   = 3,
 };
 
+enum llama_pantheon_rw_temp_mode {
+    LLAMA_PANTHEON_RW_TEMP_OFF      = 0,
+    LLAMA_PANTHEON_RW_TEMP_WINDOW   = 1, // bump temp when >= rw_temp_min_rw rewinds occur within rw_temp_window fwd steps
+    LLAMA_PANTHEON_RW_TEMP_STEP     = 2, // escalate per rewind: 0.1 -> 0.2 -> rw_temp_val (0.4 cap)
+    LLAMA_PANTHEON_RW_TEMP_BURST    = 3, // bump temp for clamp(round(rw_temp_burst_frac * rw_len), 16, 128) tokens after each rewind
+    LLAMA_PANTHEON_RW_TEMP_PANTHEON = 4, // domain-linked think-only heat: eff_max_rewinds==0 -> baseline heat, else 0.25/0.50/1.00*rw_temp_val stepwise; cools to cfg.temp after </think>
+};
+
+// Optional GGUF-baked recommended inference defaults (`pantheon.default.*`).
+// Absent keys keep `has_* == false` so legacy sidecar GGUFs retain 100% backwards-compatible behavior.
+struct llama_pantheon_defaults {
+    bool                        has_effort                   = false;
+    llama_pantheon_effort       effort                       = LLAMA_PANTHEON_EFFORT_MEDIUM;
+    bool                        has_temp                     = false;
+    float                       temp                         = 0.0f;
+    bool                        has_rw_temp_mode             = false;
+    llama_pantheon_rw_temp_mode rw_temp_mode                 = LLAMA_PANTHEON_RW_TEMP_OFF;
+    bool                        has_rw_temp_val              = false;
+    float                       rw_temp_val                  = 0.4f;
+    bool                        has_rw_temp_window           = false;
+    int32_t                     rw_temp_window               = 1024;
+    bool                        has_rw_temp_min_rw           = false;
+    int32_t                     rw_temp_min_rw               = 3;
+    bool                        has_rw_temp_burst_frac       = false;
+    float                       rw_temp_burst_frac           = 0.25f;
+    bool                        has_rw_temp_cooloff_mult     = false;
+    float                       rw_temp_cooloff_mult         = 0.0f;
+    bool                        has_rw_temp_step_offset      = false;
+    int32_t                     rw_temp_step_offset          = 0;
+    bool                        has_norw_think_temp          = false;
+    float                       norw_think_temp              = -1.0f;
+    bool                        has_rw_temp_cool_after_think = false;
+    bool                        rw_temp_cool_after_think     = false;
+    bool                        has_code_struct_boundaries   = false;
+    bool                        code_struct_boundaries       = false;
+    bool                        has_code_splice              = false;
+    bool                        code_splice                  = false;
+    bool                        has_code_splice_only         = false;
+    bool                        code_splice_only             = false;
+    bool                        has_code_strict_guard        = false;
+    bool                        code_strict_guard            = false;
+    bool                        has_code_max_rewinds         = false;
+    int32_t                     code_max_rewinds             = -1;
+    bool                        has_code_rewind_alpha        = false;
+    float                       code_rewind_alpha            = -1.0f;
+    bool                        has_thanatos                 = false;
+    bool                        thanatos                     = false;
+    bool                        has_thanatos_kmer_len        = false;
+    int32_t                     thanatos_kmer_len            = 16;
+    bool                        has_thanatos_window          = false;
+    int32_t                     thanatos_window              = 4096;
+    bool                        has_thanatos_kmer_repeats    = false;
+    int32_t                     thanatos_kmer_repeats        = 12;
+    bool                        has_thanatos_min_span        = false;
+    int32_t                     thanatos_min_span            = 48;
+    bool                        has_thanatos_sat_ratio       = false;
+    float                       thanatos_sat_ratio           = 0.30f;
+    bool                        has_thanatos_max_escapes     = false;
+    int32_t                     thanatos_max_escapes         = 3;
+    bool                        has_thanatos_temp            = false;
+    float                       thanatos_temp                = 0.8f;
+    bool                        has_thanatos_temp_tokens     = false;
+    int32_t                     thanatos_temp_tokens         = 100;
+    bool                        has_thanatos_min_think_after_escape = false;
+    int32_t                     thanatos_min_think_after_escape     = 48;
+    bool                        has_thanatos_rollback_step   = false;
+    int32_t                     thanatos_rollback_step       = 0;
+
+    bool has_any() const {
+        return has_effort || has_temp || has_rw_temp_mode || has_rw_temp_val ||
+               has_rw_temp_window || has_rw_temp_min_rw || has_rw_temp_burst_frac ||
+               has_rw_temp_cooloff_mult || has_rw_temp_step_offset || has_norw_think_temp ||
+               has_rw_temp_cool_after_think || has_code_struct_boundaries || has_code_splice ||
+               has_code_splice_only || has_code_strict_guard || has_code_max_rewinds ||
+               has_code_rewind_alpha || has_thanatos || has_thanatos_kmer_len ||
+               has_thanatos_window || has_thanatos_kmer_repeats || has_thanatos_min_span ||
+               has_thanatos_sat_ratio || has_thanatos_max_escapes || has_thanatos_temp ||
+               has_thanatos_temp_tokens || has_thanatos_min_think_after_escape ||
+               has_thanatos_rollback_step;
+    }
+};
+
+struct llama_pantheon_gen_config;
+
 struct llama_pantheon_step_scalars {
     int32_t tokens_since_t0 = 0;
     float   entropy         = 0.0f;
@@ -67,6 +151,8 @@ public:
     const std::vector<int32_t>     & domain_max_rewinds() const;
     const std::vector<float>       & gdn_alphas() const; // sigmoid(alpha_logits), flat [n_linear * n_heads]
     const std::vector<std::string> & thanatos_phrases() const; // optional GGUF-baked Thanatos escape phrases
+    const llama_pantheon_defaults  & defaults() const;         // optional GGUF-baked inference defaults (`pantheon.default.*`)
+    void apply_defaults(llama_pantheon_gen_config & cfg) const;
     static const std::vector<std::string> & default_thanatos_phrases();
     static std::vector<std::string> resolve_thanatos_phrases(
             const llama_pantheon * pantheon,
@@ -156,14 +242,6 @@ private:
 
 // End-to-end closed-loop generation driver (exact parity with Python `pantheon.engine`).
 // Works both with `pantheon != nullptr` (Pantheon + Delphi) and `pantheon == nullptr` (apples-to-apples baseline).
-enum llama_pantheon_rw_temp_mode {
-    LLAMA_PANTHEON_RW_TEMP_OFF      = 0,
-    LLAMA_PANTHEON_RW_TEMP_WINDOW   = 1, // bump temp when >= rw_temp_min_rw rewinds occur within rw_temp_window fwd steps
-    LLAMA_PANTHEON_RW_TEMP_STEP     = 2, // escalate per rewind: 0.1 -> 0.2 -> rw_temp_val (0.4 cap)
-    LLAMA_PANTHEON_RW_TEMP_BURST    = 3, // bump temp for clamp(round(rw_temp_burst_frac * rw_len), 16, 128) tokens after each rewind
-    LLAMA_PANTHEON_RW_TEMP_PANTHEON = 4, // domain-linked think-only heat: eff_max_rewinds==0 -> baseline heat, else 0.25/0.50/1.00*rw_temp_val stepwise; cools to cfg.temp after </think>
-};
-
 struct llama_pantheon_gen_config {
     llama_pantheon_effort       effort               = LLAMA_PANTHEON_EFFORT_MEDIUM;
     int32_t                     max_new              = 4096;
