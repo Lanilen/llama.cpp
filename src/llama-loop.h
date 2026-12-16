@@ -77,6 +77,13 @@ public:
     bool    shared_gdn()       const;
     size_t  n_lora_entries()   const;
 
+    // Optional GGUF-baked recommended inference defaults (`loop.default.*`; fall back to built-in values on older GGUFs).
+    int32_t default_passes()          const;
+    float   default_halt_thr()        const;
+    float   default_skip_thr_think()  const;
+    float   default_skip_thr_answer() const;
+    float   default_omega()           const;
+
     // Upload sidecar weights to the target backend and build fast tensor-name LoRA lookup
     // (when `model != nullptr`, automatically adapts unfused attn_qkv / ssm_beta / ssm_alpha
     // LoRAs to fused wqkv_z / ssm_beta_alpha_cat tensors when present on `model`).

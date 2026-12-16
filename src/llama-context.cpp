@@ -2475,9 +2475,11 @@ bool llama_context::loop_load(const std::string & path) {
                 __func__, target ? ggml_backend_name(target) : "cpu");
         return false;
     }
-    LLAMA_LOG_INFO("%s: attached recurrent-loop sidecar to backend '%s' (core=[%d,%d), T=%d, shared_gdn=%d)\n",
+    LLAMA_LOG_INFO("%s: attached recurrent-loop sidecar to backend '%s' (core=[%d,%d), T=%d, shared_gdn=%d, defaults: passes=%d halt=%.3f skip_think=%.3f skip_ans=%.3f omega=%.3f)\n",
             __func__, target ? ggml_backend_name(target) : "cpu",
-            loaded->core_start(), loaded->core_end(), loaded->t_max(), (int) loaded->shared_gdn());
+            loaded->core_start(), loaded->core_end(), loaded->t_max(), (int) loaded->shared_gdn(),
+            loaded->default_passes(), loaded->default_halt_thr(),
+            loaded->default_skip_thr_think(), loaded->default_skip_thr_answer(), loaded->default_omega());
     for (auto & s : loop_phase_slots) {
         ggml_backend_sched_synchronize(s.sched.get());
     }
@@ -2505,6 +2507,11 @@ bool llama_context::loop_load(const std::string & path) {
     loop_phase_slots.clear();
     loop_recr_snap.clear();
     loop_adapter = std::move(loaded);
+    loop_cfg.T               = loop_adapter->default_passes();
+    loop_cfg.halt_thr        = loop_adapter->default_halt_thr();
+    loop_cfg.skip_thr_think  = loop_adapter->default_skip_thr_think();
+    loop_cfg.skip_thr_answer = loop_adapter->default_skip_thr_answer();
+    loop_cfg.omega           = loop_adapter->default_omega();
     loop_state_cur = {};
     loop_prof = {};
     if (const char * e = getenv("LLAMA_LOOP_PROFILE")) {
@@ -2516,6 +2523,18 @@ bool llama_context::loop_load(const std::string & path) {
 
 void llama_context::loop_set_config(const llama_loop_config & cfg) {
     loop_cfg = cfg;
+    if (loop_adapter) {
+        if (loop_cfg.T < 0)               { loop_cfg.T               = loop_adapter->default_passes(); }
+        if (loop_cfg.halt_thr < 0.0f)     { loop_cfg.halt_thr        = loop_adapter->default_halt_thr(); }
+        if (loop_cfg.skip_thr_think < 0.0f)  { loop_cfg.skip_thr_think  = loop_adapter->default_skip_thr_think(); }
+        if (loop_cfg.skip_thr_answer < 0.0f) { loop_cfg.skip_thr_answer = loop_adapter->default_skip_thr_answer(); }
+        if (loop_cfg.omega < 0.0f)        { loop_cfg.omega           = loop_adapter->default_omega(); }
+    } else {
+        if (loop_cfg.halt_thr < 0.0f)        { loop_cfg.halt_thr        = 0.92f; }
+        if (loop_cfg.skip_thr_think < 0.0f)  { loop_cfg.skip_thr_think  = 0.95f; }
+        if (loop_cfg.skip_thr_answer < 0.0f) { loop_cfg.skip_thr_answer = 0.95f; }
+        if (loop_cfg.omega < 0.0f)           { loop_cfg.omega           = 0.0f; }
+    }
 }
 
 void llama_context::loop_set_in_think(bool in_think) {
