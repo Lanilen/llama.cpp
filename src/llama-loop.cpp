@@ -184,6 +184,13 @@ struct llama_loop::impl {
     int32_t skip_hidden      = 64;
     bool    shared_gdn       = true;
 
+    // Optional GGUF-baked inference defaults (`loop.default.*`)
+    int32_t default_passes          = 4;
+    float   default_halt_thr        = 0.92f;
+    float   default_skip_thr_think  = 0.95f;
+    float   default_skip_thr_answer = 0.95f;
+    float   default_omega           = 0.0f;
+
     // WorkspaceEntry
     std::vector<float> e_norm_s, e_norm_a;
     std::vector<float> e_entry_a, e_entry_b;
@@ -238,6 +245,11 @@ int32_t llama_loop::d_model()          const { return pimpl->d_model; }
 int32_t llama_loop::core_start()       const { return pimpl->core_start; }
 int32_t llama_loop::core_end()         const { return pimpl->core_end; }
 int32_t llama_loop::t_max()            const { return pimpl->t_max; }
+int32_t llama_loop::default_passes()          const { return pimpl->default_passes; }
+float   llama_loop::default_halt_thr()        const { return pimpl->default_halt_thr; }
+float   llama_loop::default_skip_thr_think()  const { return pimpl->default_skip_thr_think; }
+float   llama_loop::default_skip_thr_answer() const { return pimpl->default_skip_thr_answer; }
+float   llama_loop::default_omega()           const { return pimpl->default_omega; }
 int32_t llama_loop::slots()            const { return pimpl->slots; }
 int32_t llama_loop::entry_rank()       const { return pimpl->entry_rank; }
 int32_t llama_loop::mixer_rank()       const { return pimpl->mixer_rank; }
@@ -292,6 +304,11 @@ std::unique_ptr<llama_loop> llama_loop::load(const std::string & path) {
     m.has_skip_gate    = kv_bool(gctx.get(), "loop.has_skip_gate", false);
     m.skip_hidden      = kv_i32(gctx.get(), "loop.skip_hidden", 64);
     m.shared_gdn       = kv_bool(gctx.get(), "loop.shared_gdn", true);
+    m.default_passes          = kv_i32(gctx.get(), "loop.default.passes", m.t_max);
+    m.default_halt_thr        = kv_f32(gctx.get(), "loop.default.halt_thr", 0.92f);
+    m.default_skip_thr_think  = kv_f32(gctx.get(), "loop.default.skip_thr_think", 0.95f);
+    m.default_skip_thr_answer = kv_f32(gctx.get(), "loop.default.skip_thr_answer", 0.95f);
+    m.default_omega           = kv_f32(gctx.get(), "loop.default.omega", 0.0f);
 
     bool ok = true;
     ok &= load_tensor_f32(gctx.get(), fp, data_off, "entry.norm_s",       m.e_norm_s);

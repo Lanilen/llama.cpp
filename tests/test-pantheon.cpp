@@ -197,13 +197,41 @@ static void test_gguf_parity(const std::string & gguf_path, const std::string & 
     CHECK(pan != nullptr);
 
     if (ref_path.empty()) {
-        std::printf("  [PASS] loaded GGUF '%s' (experts=%zu, gdn_gates=%zu, thanatos_phrases=%zu)\n",
-            gguf_path.c_str(), pan->experts().size(), pan->gdn_alphas().size(), pan->thanatos_phrases().size());
+        const auto & defs = pan->defaults();
+        std::printf("  [PASS] loaded GGUF '%s' (experts=%zu, gdn_gates=%zu, thanatos_phrases=%zu, baked_defaults=%d)\n",
+            gguf_path.c_str(), pan->experts().size(), pan->gdn_alphas().size(),
+            pan->thanatos_phrases().size(), (int) defs.has_any());
         if (!pan->thanatos_phrases().empty()) {
             auto r_def = llama_pantheon::resolve_thanatos_phrases(pan.get(), {}, "", {});
             CHECK(r_def == pan->thanatos_phrases());
             auto r_cli = llama_pantheon::resolve_thanatos_phrases(pan.get(), {}, "", { "", "OVERRIDE_2", "" });
             CHECK(r_cli.size() >= 2 && r_cli[0] == pan->thanatos_phrases()[0] && r_cli[1] == "OVERRIDE_2");
+        }
+        llama_pantheon_gen_config gcfg;
+        pan->apply_defaults(gcfg);
+        if (defs.has_effort)                   CHECK(gcfg.effort == defs.effort);
+        if (defs.has_temp)                     CHECK(std::fabs(gcfg.temp - defs.temp) < 1e-6f);
+        if (defs.has_rw_temp_mode)             CHECK(gcfg.rw_temp_mode == defs.rw_temp_mode);
+        if (defs.has_rw_temp_val)              CHECK(std::fabs(gcfg.rw_temp_val - defs.rw_temp_val) < 1e-6f);
+        if (defs.has_rw_temp_step_offset)      CHECK(gcfg.rw_temp_step_offset == defs.rw_temp_step_offset);
+        if (defs.has_rw_temp_cooloff_mult)     CHECK(std::fabs(gcfg.rw_temp_cooloff_mult - defs.rw_temp_cooloff_mult) < 1e-6f);
+        if (defs.has_rw_temp_cool_after_think) CHECK(gcfg.rw_temp_cool_after_think == defs.rw_temp_cool_after_think);
+        if (defs.has_code_splice_only)         CHECK(gcfg.code_splice_only == defs.code_splice_only);
+        if (defs.has_code_strict_guard)        CHECK(gcfg.code_strict_guard == defs.code_strict_guard);
+        if (defs.has_code_max_rewinds)         CHECK(gcfg.code_max_rewinds == defs.code_max_rewinds);
+        if (defs.has_code_rewind_alpha)        CHECK(std::fabs(gcfg.code_rewind_alpha - defs.code_rewind_alpha) < 1e-6f);
+        if (defs.has_thanatos)                 CHECK(gcfg.doom_catch == defs.thanatos);
+        if (defs.has_thanatos_kmer_len)        CHECK(gcfg.doom_kmer_len == defs.thanatos_kmer_len);
+        if (defs.has_thanatos_window)          CHECK(gcfg.doom_window == defs.thanatos_window);
+        if (defs.has_thanatos_kmer_repeats)    CHECK(gcfg.doom_kmer_repeats == defs.thanatos_kmer_repeats);
+        if (defs.has_thanatos_sat_ratio)       CHECK(std::fabs(gcfg.doom_sat_ratio - defs.thanatos_sat_ratio) < 1e-6f);
+        if (defs.has_thanatos_max_escapes)     CHECK(gcfg.doom_max_escapes == defs.thanatos_max_escapes);
+        if (defs.has_thanatos_temp)            CHECK(std::fabs(gcfg.doom_temp - defs.thanatos_temp) < 1e-6f);
+        if (defs.has_thanatos_temp_tokens)     CHECK(gcfg.doom_temp_tokens == defs.thanatos_temp_tokens);
+        if (defs.has_thanatos_min_think_after_escape) CHECK(gcfg.doom_min_think_after_escape == defs.thanatos_min_think_after_escape);
+        if (defs.has_any()) {
+            std::printf("  [PASS] verified pantheon.default.* application (effort=%d temp=%.2f rw_mode=%d code_splice_only=%d thanatos=%d)\n",
+                (int) gcfg.effort, gcfg.temp, (int) gcfg.rw_temp_mode, (int) gcfg.code_splice_only, (int) gcfg.doom_catch);
         }
         return;
     }

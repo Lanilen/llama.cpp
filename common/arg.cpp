@@ -3189,28 +3189,28 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
     ));
     add_opt(common_arg(
         {"--loop-halt-thr"}, "F",
-        string_format("HaltingHead early-exit threshold for --loop-adapter (<= 0 disables, default: %.2f)", params.loop_halt_thr),
+        "HaltingHead early-exit threshold for --loop-adapter (0 disables; omitted uses GGUF loop.default.halt_thr or 0.92)",
         [](common_params & params, const std::string & value) {
             params.loop_halt_thr = std::stof(value);
         }
     ));
     add_opt(common_arg(
         {"--loop-skip-thr-think"}, "F",
-        string_format("SkipGate threshold inside <think> for --loop-adapter (<= 0 disables, default: %.2f)", params.loop_skip_thr_think),
+        "SkipGate threshold inside <think> for --loop-adapter (0 disables; omitted uses GGUF loop.default.skip_thr_think or 0.95)",
         [](common_params & params, const std::string & value) {
             params.loop_skip_thr_think = std::stof(value);
         }
     ));
     add_opt(common_arg(
         {"--loop-skip-thr-answer"}, "F",
-        string_format("SkipGate threshold outside <think> for --loop-adapter (<= 0 disables, default: %.2f)", params.loop_skip_thr_answer),
+        "SkipGate threshold outside <think> for --loop-adapter (0 disables; omitted uses GGUF loop.default.skip_thr_answer or 0.95)",
         [](common_params & params, const std::string & value) {
             params.loop_skip_thr_answer = std::stof(value);
         }
     ));
     add_opt(common_arg(
         {"--loop-omega"}, "F",
-        string_format("LoopCD readout nudge inside <think> for --loop-adapter (default: %.2f)", params.loop_omega),
+        "LoopCD readout nudge inside <think> for --loop-adapter (omitted uses GGUF loop.default.omega or 0.0)",
         [](common_params & params, const std::string & value) {
             params.loop_omega = std::stof(value);
         }

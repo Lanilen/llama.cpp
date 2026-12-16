@@ -269,6 +269,19 @@ int main(int argc, char ** argv) {
 
     if (!gguf_path.empty() && !ref_path.empty()) {
         test_pytorch_parity(gguf_path, ref_path);
+    } else if (!gguf_path.empty()) {
+        auto loop = llama_loop::load(gguf_path);
+        CHECK(loop != nullptr);
+        CHECK(loop->default_passes() >= 1 && loop->default_passes() <= loop->t_max());
+        CHECK(loop->default_halt_thr() >= 0.0f && loop->default_halt_thr() <= 1.0f);
+        CHECK(loop->default_skip_thr_think() >= 0.0f && loop->default_skip_thr_think() <= 1.0f);
+        CHECK(loop->default_skip_thr_answer() >= 0.0f && loop->default_skip_thr_answer() <= 1.0f);
+        CHECK(loop->default_omega() >= 0.0f);
+        std::printf(
+            "[ok] loaded GGUF '%s' (d=%d, t_max=%d, defaults: passes=%d halt=%.3f skip_think=%.3f skip_ans=%.3f omega=%.3f)\n",
+            gguf_path.c_str(), loop->d_model(), loop->t_max(),
+            loop->default_passes(), loop->default_halt_thr(),
+            loop->default_skip_thr_think(), loop->default_skip_thr_answer(), loop->default_omega());
     }
 
     std::printf("test-recurrent-loop: ALL PASSED\n");
