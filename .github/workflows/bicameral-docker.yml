@@ -43,6 +43,10 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
+      - name: Normalize lowercase GHCR owner
+        id: meta
+        run: echo "owner=${GITHUB_REPOSITORY_OWNER,,}" >> "$GITHUB_OUTPUT"
+
       - name: Build and push image
         uses: docker/build-push-action@v6
         with:
@@ -52,7 +56,7 @@ jobs:
             BACKEND=${{ matrix.backend }}
           push: true
           tags: |
-            ghcr.io/${{ github.repository_owner }}/bicameral:${{ matrix.backend }}
-            ${{ inputs.tag != '' && format('ghcr.io/{0}/bicameral:{1}-{2}', github.repository_owner, inputs.tag, matrix.backend) || '' }}
+            ghcr.io/${{ steps.meta.outputs.owner }}/bicameral:${{ matrix.backend }}
+            ${{ inputs.tag != '' && format('ghcr.io/{0}/bicameral:{1}-{2}', steps.meta.outputs.owner, inputs.tag, matrix.backend) || '' }}
           cache-from: type=gha,scope=bicameral-${{ matrix.backend }}
           cache-to: type=gha,mode=max,scope=bicameral-${{ matrix.backend }}
