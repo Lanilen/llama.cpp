@@ -13,8 +13,8 @@
 #   docker run --rm -p 8080:8080 --device /dev/dri -e MODEL_PRESET=9b -v bicameral-models:/models bicameral:vulkan
 
 ARG BACKEND=cpu
-ARG CUDA_BASE=nvidia/cuda:12.6.3-devel-ubuntu24.04
-ARG CUDA_RUNTIME=nvidia/cuda:12.6.3-runtime-ubuntu24.04
+ARG CUDA_BASE=nvidia/cuda:12.8.1-devel-ubuntu24.04
+ARG CUDA_RUNTIME=nvidia/cuda:12.8.1-runtime-ubuntu24.04
 
 # ---------- Stage 1: Builder variants ----------
 FROM ubuntu:24.04 AS builder-cpu
@@ -22,7 +22,6 @@ ENV DEBIAN_FRONTEND=noninteractive
 RUN apt-get update && apt-get install -y --no-install-recommends \
       build-essential cmake ninja-build git ca-certificates libssl-dev \
     && rm -rf /var/lib/apt/lists/*
-ENV CMAKE_BACKEND_ARGS="-DGGML_NATIVE=OFF -DGGML_AVX2=ON -DGGML_FMA=ON -DGGML_F16C=ON"
 
 FROM ubuntu:24.04 AS builder-vulkan
 ENV DEBIAN_FRONTEND=noninteractive
@@ -30,26 +29,34 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
       build-essential cmake ninja-build git ca-certificates libssl-dev \
       libvulkan-dev glslc spirv-tools \
     && rm -rf /var/lib/apt/lists/*
-ENV CMAKE_BACKEND_ARGS="-DGGML_NATIVE=OFF -DGGML_VULKAN=ON"
 
 FROM ${CUDA_BASE} AS builder-cuda
 ENV DEBIAN_FRONTEND=noninteractive
 RUN apt-get update && apt-get install -y --no-install-recommends \
       build-essential cmake ninja-build git ca-certificates libssl-dev \
     && rm -rf /var/lib/apt/lists/*
-ENV CMAKE_BACKEND_ARGS="-DGGML_NATIVE=OFF -DGGML_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=75;80;86;89;90"
 
 FROM builder-${BACKEND} AS builder
+ARG BACKEND=cpu
 WORKDIR /src
 COPY . .
-RUN cmake -B /build -G Ninja \
+RUN set -e; \
+    EXTRA=""; \
+    if [ "$BACKEND" = "cpu" ]; then \
+      EXTRA="-DGGML_NATIVE=OFF -DGGML_AVX2=ON -DGGML_FMA=ON -DGGML_F16C=ON"; \
+    elif [ "$BACKEND" = "vulkan" ]; then \
+      EXTRA="-DGGML_NATIVE=OFF -DGGML_VULKAN=ON"; \
+    elif [ "$BACKEND" = "cuda" ]; then \
+      EXTRA="-DGGML_NATIVE=OFF -DGGML_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=75;80;86;89;90;120"; \
+    fi; \
+    cmake -B /build -G Ninja \
       -DCMAKE_BUILD_TYPE=Release \
       -DBUILD_SHARED_LIBS=OFF \
       -DLLAMA_BUILD_TESTS=OFF \
       -DLLAMA_BUILD_EXAMPLES=OFF \
       -DLLAMA_BUILD_SERVER=OFF \
       -DLLAMA_OPENSSL=ON \
-      ${CMAKE_BACKEND_ARGS} \
+      $EXTRA \
     && cmake --build /build --target llama-pantheon-server llama-pantheon-eval -j "$(nproc)"
 
 # ---------- Stage 2: Slim Runtime variants ----------
