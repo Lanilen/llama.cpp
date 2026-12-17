@@ -301,6 +301,10 @@ struct llama_pantheon_gen_config {
     std::function<void(bool)> on_think_changed;
     std::function<void(int32_t &, bool &)> on_step_telemetry;
     std::function<void(int32_t &, bool &, float &, float &)> on_step_telemetry_full;
+    // Optional streaming callback: `event == nullptr` for normal tokens (`in_think` indicates reasoning vs. answer),
+    // or a lifecycle tag ("rewind", "code_splice", "thanatos_escape", "thanatos_close", "delphi_close", "thanatos_ans_stop").
+    // Return false to abort generation early (e.g., client disconnected).
+    std::function<bool(const std::string & piece, bool in_think, const char * event)> on_piece;
 };
 
 struct llama_pantheon_gen_result {
