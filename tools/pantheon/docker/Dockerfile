@@ -23,11 +23,11 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
       build-essential cmake ninja-build git ca-certificates libssl-dev \
     && rm -rf /var/lib/apt/lists/*
 
-FROM ubuntu:24.04 AS builder-vulkan
+FROM ubuntu:26.04 AS builder-vulkan
 ENV DEBIAN_FRONTEND=noninteractive
 RUN apt-get update && apt-get install -y --no-install-recommends \
       build-essential cmake ninja-build git ca-certificates libssl-dev \
-      libvulkan-dev glslc spirv-tools \
+      libvulkan-dev glslc spirv-headers spirv-tools \
     && rm -rf /var/lib/apt/lists/*
 
 FROM ${CUDA_BASE} AS builder-cuda
@@ -66,7 +66,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
       ca-certificates curl libgomp1 libssl3 \
     && rm -rf /var/lib/apt/lists/*
 
-FROM ubuntu:24.04 AS runtime-vulkan
+FROM ubuntu:26.04 AS runtime-vulkan
 ENV DEBIAN_FRONTEND=noninteractive NGL=99
 RUN apt-get update && apt-get install -y --no-install-recommends \
       ca-certificates curl libgomp1 libssl3 libvulkan1 mesa-vulkan-drivers \
