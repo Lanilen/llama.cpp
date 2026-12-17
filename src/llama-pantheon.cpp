@@ -3020,7 +3020,9 @@ llama_pantheon_gen_result llama_pantheon_generate(
         gen_ids.push_back(nxt);
         gen_pieces.push_back(piece);
 
+        bool is_think_close_tok = false;
         if (think_end_id != LLAMA_TOKEN_NULL && nxt == think_end_id) {
+            is_think_close_tok = true;
             in_think = false;
             crystal_active = false;
             close_think_armed = false;
@@ -3030,6 +3032,12 @@ llama_pantheon_gen_result llama_pantheon_generate(
             res.close_delphi_prob = last_delphi_prob;
             if (cfg.on_think_changed) {
                 cfg.on_think_changed(false);
+            }
+        }
+        if (cfg.on_piece && !is_think_close_tok) {
+            if (!cfg.on_piece(piece, in_think, nullptr)) {
+                res.finish_reason = "cancelled";
+                break;
             }
         }
 
@@ -3138,6 +3146,9 @@ llama_pantheon_gen_result llama_pantheon_generate(
                     res.stopped_by_thanatos_answer = true;
                     res.finish_reason = "stop";
                     res.rewind_kinds.push_back(std::string("thanatos_ans_stop:") + adm.reason);
+                    if (cfg.on_piece) {
+                        cfg.on_piece("", false, "thanatos_ans_stop");
+                    }
                     break;
                 }
             }
@@ -3331,6 +3342,10 @@ llama_pantheon_gen_result llama_pantheon_generate(
                         if (decode_err) {
                             break;
                         }
+                        if (cfg.on_piece && !cfg.on_piece("", true, "thanatos_escape")) {
+                            res.finish_reason = "cancelled";
+                            break;
+                        }
                         doom_floor_idx            = (int32_t) gen_ids.size();
                         last_doom_post_gen_idx    = doom_floor_idx;
                         doom_temp_remaining       = cfg.doom_temp_tokens;
@@ -3359,6 +3374,10 @@ llama_pantheon_gen_result llama_pantheon_generate(
                         inject_toks(close_inj);
                         answer_start_idx = (int32_t) gen_ids.size();
                         if (decode_err) {
+                            break;
+                        }
+                        if (cfg.on_piece && !cfg.on_piece("", false, "thanatos_close")) {
+                            res.finish_reason = "cancelled";
                             break;
                         }
                         continue;
@@ -3541,12 +3560,16 @@ llama_pantheon_gen_result llama_pantheon_generate(
                         if (decode_err) {
                             break;
                         }
+                        if (cfg.on_piece && !cfg.on_piece("", true, "code_splice")) {
+                            res.finish_reason = "cancelled";
+                            break;
+                        }
                     }
                     break;
                 }
             }
             if (spliced) {
-                if (res.finish_reason == "decode_error") {
+                if (res.finish_reason == "decode_error" || res.finish_reason == "cancelled") {
                     break;
                 }
                 continue;
@@ -3592,6 +3615,10 @@ llama_pantheon_gen_result llama_pantheon_generate(
                     }
                 }
                 answer_start_idx = (int32_t) gen_ids.size();
+                if (cfg.on_piece && !cfg.on_piece("", false, "delphi_close")) {
+                    res.finish_reason = "cancelled";
+                    break;
+                }
                 continue;
             }
         }
@@ -3715,8 +3742,15 @@ llama_pantheon_gen_result llama_pantheon_generate(
                                 16, 128);
                         }
                         cooldown = cfg.cooldown_tokens;
+                        if (cfg.on_piece && !cfg.on_piece("", true, "rewind")) {
+                            res.finish_reason = "cancelled";
+                            break;
+                        }
                     }
                 }
+            }
+            if (res.finish_reason == "cancelled") {
+                break;
             }
             continue;
         }
