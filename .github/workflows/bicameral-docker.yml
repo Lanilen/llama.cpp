@@ -3,6 +3,16 @@ name: Publish Bicameral Docker Images & Binaries
 on:
   workflow_dispatch:
     inputs:
+      backend:
+        description: 'Backend to build (all, cpu, vulkan, or cuda)'
+        required: false
+        default: 'all'
+        type: choice
+        options:
+          - all
+          - cpu
+          - vulkan
+          - cuda
       tag:
         description: 'Optional extra image tag (e.g. v1.0)'
         required: false
@@ -23,6 +33,7 @@ jobs:
       fail-fast: false
       matrix:
         backend: [cpu, vulkan, cuda]
+    if: github.event_name != 'workflow_dispatch' || inputs.backend == 'all' || inputs.backend == matrix.backend
     steps:
       - name: Checkout
         uses: actions/checkout@v4
